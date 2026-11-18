@@ -1,4 +1,5 @@
 const {assertCustomerRelationship,grantCustomerRelationship}=require('./customer-store-relationship');
+const {mountCustomerContainment,requireC16Operation}=require('./c16-containment');
 /**
  * Import function triggers from their respective sub-packages:
  *
@@ -96,7 +97,8 @@ const LOOKUP_CLIENT_ALLOWED_ORIGINS = [
   'http://127.0.0.1:5000',
 ];
 // Preview sessions are never credentials for Customer-self operations.
-const customerSelfCall=(handler,{readOnly=false}={})=>onCall({cors:LOOKUP_CLIENT_ALLOWED_ORIGINS},async request=>{
+const customerSelfCall=(handler,{readOnly=false,pauseSetting}={})=>onCall({cors:LOOKUP_CLIENT_ALLOWED_ORIGINS},async request=>{
+  if(pauseSetting)requireC16Operation(pauseSetting);
   if(request.rawRequest?.headers?.['x-customer-preview'] || request.data?.previewSession || request.data?.mode==='ADMIN_CUSTOMER_PREVIEW') {
     throw new HttpsError('permission-denied','Indisponível no modo administrativo.');
   }
@@ -108,8 +110,8 @@ const customerSelfCall=(handler,{readOnly=false}={})=>onCall({cors:LOOKUP_CLIENT
 exports.customerAccount = customerSelfCall( customerAccounts.account,{readOnly:true});
 exports.customerCompleteProfile = customerSelfCall( customerAccounts.completeProfile);
 exports.customerPhoneClaimStatus=customerSelfCall(customerPhoneClaim.status,{readOnly:true});
-exports.customerPhoneClaimStart=customerSelfCall(customerPhoneClaim.start);
-exports.customerPhoneClaimConfirm=customerSelfCall(customerPhoneClaim.confirm);
+exports.customerPhoneClaimStart=customerSelfCall(customerPhoneClaim.start,{pauseSetting:'C16_PAUSE_PHONE_CLAIM'});
+exports.customerPhoneClaimConfirm=customerSelfCall(customerPhoneClaim.confirm,{pauseSetting:'C16_PAUSE_PHONE_CLAIM'});
 exports.customerUpdate = customerSelfCall( customerAccounts.update);
 exports.customerOrders = customerSelfCall( customerAccounts.orders,{readOnly:true});
 exports.customerOrderDetail = customerSelfCall( customerAccounts.orderDetail,{readOnly:true});
@@ -434,7 +436,10 @@ const verifyManagementAccess = async (uid) => {
 
 const {createAdminOrderEdit,createOrderAuthorizer} = require('./admin-order-edit');
 const adminOrderEdit = createAdminOrderEdit({db, admin, HttpsError, authorize:createOrderAuthorizer({db,HttpsError,assertActiveUser,sanitizePermissions,extractStoreIds})});
-exports.adminOrderSave = onCall({region:'us-central1',timeoutSeconds:60},adminOrderEdit.save);
+exports.adminOrderSave = onCall({region:'us-central1',timeoutSeconds:60},async request=>{
+  requireC16Operation('C16_PAUSE_ORDER_EDIT');
+  return adminOrderEdit.save(request);
+});
 exports.adminOrderHistory = onCall({region:'us-central1',timeoutSeconds:60},adminOrderEdit.history);
 const {createManualOrderPayment,createManualPaymentAuthorizer}=require('./manual-order-payment');
 exports.adminOrderReceivePayment=onCall({region:'us-central1',timeoutSeconds:60},createManualOrderPayment({db,admin,HttpsError,
@@ -1293,6 +1298,7 @@ const getStoreAvailability = (storeConfig, now = new Date()) => {
 // API Express para o Cardápio Online
 const app = express();
 app.use(cors({origin: true})); // Habilita CORS para a API do cardápio
+mountCustomerContainment(app);
 app.use(express.json());
 const staffCustomerDirectory=createStaffCustomerDirectory({db,resolveCustomerId:id=>customerRegistry.resolveId(id),
   authorize:createDirectoryAuthorizer({db,assertActiveUser,normalizeRole,sanitizePermissions,extractStoreIds})});
