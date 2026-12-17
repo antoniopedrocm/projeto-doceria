@@ -80,3 +80,13 @@ playstore-builds/
 /pedidos-compra-worktree/
 /contador-prod-worktree/
 /pedidos-compra-producao-worktree/
+
+# Local machine migration: NEVER publish credentials, archives or recovery material
+credenciais/
+**/credenciais/
+*.7z
+*.agbackup
+*.backup.enc
+.env*
+!.env.example
+!.env.*.example
