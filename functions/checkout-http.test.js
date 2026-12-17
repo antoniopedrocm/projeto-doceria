@@ -2,6 +2,7 @@ process.env.FIRESTORE_EMULATOR_HOST='127.0.0.1:8080';
 process.env.FIREBASE_AUTH_EMULATOR_HOST='127.0.0.1:9099';
 process.env.GCLOUD_PROJECT='demo-doceria-checkout';
 process.env.FUNCTIONS_EMULATOR='true';
+process.env.FREIGHT_DISTANCE_PROVIDER='legacy';
 process.env.GOOGLE_MAPS_SERVER_API_KEY='test-only-not-a-real-key';
 const {test,after,before}=require('node:test');
 const assert=require('node:assert/strict');
@@ -11,6 +12,7 @@ const {digest}=require('./checkout-auth');
 const {seedRegistry}=require('./customer-registry.test-fixture');
 const originalFetch=global.fetch;
 let links=0;
+let freightLookups=0;
 let nextLinkError=null;
 let nextCheckResult=null;
 const checkBodies=[];
@@ -18,6 +20,7 @@ const linkBodies=[];
 // Only this test process substitutes the external provider. Production has no mock endpoint.
 global.fetch=async(url,options)=>{
   if(String(url).startsWith('https://maps.googleapis.com/maps/api/distancematrix/json?')) {
+    freightLookups++;
     const params=new URL(url).searchParams;
     assert.equal(params.get('mode'),'driving');
     assert.equal(params.get('key'),'test-only-not-a-real-key');
@@ -37,7 +40,11 @@ global.fetch=async(url,options)=>{
   return originalFetch(url,options);
 };
 const functions=require('./index');
-const server=http.createServer(functions.api);
+const express=require('express');
+const app=express();
+app.post('/adminOrderSave',express.json(),functions.adminOrderSave);
+app.use(functions.api);
+const server=http.createServer(app);
 const store='http-test-store';let base,token,anonymousToken,customerId,db,identityToken;
 before(async()=>{
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));base=`http://127.0.0.1:${server.address().port}`;
@@ -387,15 +394,30 @@ test('HTTP valida frete e distância contra endereço server-side e snapshot no 
   }
   assert.equal((await send({...b,valorFrete:0})).status,409);
   assert.equal((await send(b)).data.id,accepted.data.id);
+  const guestContext=await selectIdentity('guest',null,null);
+  assert.equal(guestContext.status,200);
+  const legacyInput={itens:b.itens,clienteNome:b.cliente.nome,telefone:b.cliente.telefone,
+    checkoutIdentityToken:guestContext.data.token,idempotencyKey:require('node:crypto').randomUUID(),
+    clienteEndereco:'Rua de teste',distanciaFreteKm:2};
   const legacy=await originalFetch(base+`/pedidos?lojaId=${store}`,{method:'POST',
     headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({itens:b.itens,clienteEndereco:'Rua de teste',distanciaFreteKm:2,frete:0})});
+    body:JSON.stringify({...legacyInput,frete:0})});
   assert.equal(legacy.status,409);
   const alias=await originalFetch(base+`/pedidos?lojaId=${store}`,{method:'POST',
     headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({itens:b.itens,clienteEndereco:'Outro endereço',cliente:{endereco:'Rua de teste'},frete:4,distanciaFreteKm:2})});
+    body:JSON.stringify({...legacyInput,clienteEndereco:'Outro endereço',cliente:{endereco:'Rua de teste'},frete:4})});
   assert.equal(alias.status,409);
-  const offline=await send({...b,cliente:{...b.cliente,id:null},pagamento:{forma:'Dinheiro'},
+  const delivery=await originalFetch(base+`/pedidos?lojaId=${store}`,{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({...legacyInput,frete:4})});
+  assert.equal(delivery.status,201);
+  const {id}=await delivery.json();
+  const order=(await db.doc(`lojas/${store}/pedidos/${id}`).get()).data();
+  assert.equal(order.valorFrete,4);
+  assert.equal(order.total,14);
+  assert.equal(order.paymentMode,'AGREED_LATER');
+  const offline=await send({...b,checkoutIdentityToken:guestContext.data.token,
+    cliente:{...b.cliente,id:null},pagamento:{mode:'AGREED_LATER',forma:'A combinar'},
     idempotencyKey:require('node:crypto').randomUUID()},anonymousToken);
   assert.equal(offline.status,200,JSON.stringify(offline));
   assert.equal(offline.data.total,14);
@@ -410,7 +432,8 @@ test('HTTP valida frete e distância contra endereço server-side e snapshot no 
 });
 test('visitante offline preserva criação sem gateway e status não é controlado pelo navegador',async()=>{
   const previousLinks=links;
-  const b=body();b.pagamento.forma='Dinheiro';b.status='Entregue';b.cliente.id=null;
+  const {input}=await guestFixture();
+  const b={...input,status:'Entregue'};
   const r=await send(b,anonymousToken);assert.equal(r.status,200,JSON.stringify(r.data));
   assert.equal((await db.doc(`lojas/${store}/pedidos/${r.data.id}`).get()).data().status,'Pendente');assert.equal(links,previousLinks);
 });
@@ -509,6 +532,343 @@ async function guestFixture(mode='AGREED_LATER') {
     pagamento:{mode,forma:mode==='ONLINE_NOW'?'Online':'A combinar'},whatsappConsent:{accepted:true,version:'order-confirmation-v1'}};
   return {input,product,context:selected.data};
 }
+test('GUEST modalidades globais das lojas futuras confirmam retirada e entrega conforme configuração',async()=>{
+  const schedule=Object.fromEntries(['sun','mon','tue','wed','thu','fri','sat'].map(day=>[day,{enabled:true,open:'00:00',close:'23:59'}]));
+  const linksBefore=links;
+  for(const [storeId,pickupEnabled,deliveryEnabled] of [
+    ['future-pickup',true,false],['future-delivery',false,true],['future-both',true,true],
+  ]) {
+    const root='lojas/'+storeId;
+    await db.doc(root).set({nome:'Loja sintética',ativo:true,storeConfigVersion:1});
+    await db.doc(root+'/configuracoes/storefront').set({
+      schemaVersion:1,catalog:{enabled:true,category:'Delivery'},pickup:{enabled:pickupEnabled},delivery:{enabled:deliveryEnabled},
+    });
+    await db.doc(root+'/configuracoes/config').set({
+      timezone:'America/Sao_Paulo',schedule,manualOverride:{mode:'force_open'},
+      frete:{lat:-16,lng:-49,valorPorKm:2,valorMinimoFrete:3},
+    });
+    const product=db.doc(root+'/produtos/fixture');
+    await product.set({nome:'Sintético',ativo:true,status:'Ativo',preco:10,estoque:2});
+    const context=await selectIdentity('guest',null,null,storeId);
+    assert.equal(context.status,200);
+    const sendGuest=async(payload)=>{
+      const response=await originalFetch(base+'/checkout/confirmar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+      return {status:response.status,data:await response.json()};
+    };
+    for(const [pickup,allowed] of [[true,pickupEnabled],[false,deliveryEnabled]]) {
+      const request={
+        lojaId:storeId,checkoutIdentityToken:context.data.token,idempotencyKey:storeId+'-order-'+pickup,
+        cliente:{nome:'Visitante sintético',telefone:'62985559991',endereco:pickup?'Retirar na Loja':'Rua de teste'},
+        itens:[{produtoId:'fixture',preco:10,quantity:1}],subtotal:10,valorFrete:pickup?0:4,
+        delivery:{pickup},pagamento:{mode:'AGREED_LATER',forma:'A combinar'},
+      };
+      const beforeFreight=freightLookups;
+      const result=await sendGuest(request);
+      if(!allowed) {
+        assert.equal(result.status,409,JSON.stringify(result));
+        assert.equal(result.data.code,pickup?'PICKUP_UNAVAILABLE':'DELIVERY_UNAVAILABLE');
+        assert.equal(freightLookups,beforeFreight);
+        const legacyResponse=await originalFetch(base+'/pedidos',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({...request,clienteEndereco:request.cliente.endereco})});
+        assert.equal(legacyResponse.status,409);
+        assert.equal((await legacyResponse.json()).code,pickup?'PICKUP_UNAVAILABLE':'DELIVERY_UNAVAILABLE');
+        continue;
+      }
+      assert.equal(result.status,200,JSON.stringify(result));
+      assert.equal(freightLookups-beforeFreight,pickup?0:1);
+      const order=(await db.doc(root+'/pedidos/'+result.data.id).get()).data();
+      assert.equal(order.tipoFrete,pickup?'retirada':'calculado');
+      assert.equal(order.valorFrete,pickup?0:4);
+      assert.equal(order.clienteId,null);
+      assert.equal(order.paymentMode,'AGREED_LATER');
+      const legacyChoice=await sendGuest({...request,pagamento:{forma:'Dinheiro'}});
+      assert.equal(legacyChoice.status,403);
+    }
+    assert.equal((await db.collection(root+'/pedidos').get()).size,Number(pickupEnabled)+Number(deliveryEnabled));
+    assert.equal((await product.get()).get('estoque'),2-Number(pickupEnabled)-Number(deliveryEnabled));
+  }
+  assert.equal(links,linksBefore);
+});
+test('GUEST criação pública compartilha política, idempotência e posse da tentativa',async()=>{
+  const f=await guestFixture();
+  const legacy={
+    lojaId:store,
+    checkoutIdentityToken:f.context.token,
+    idempotencyKey:f.input.idempotencyKey,
+    clienteNome:f.input.cliente.nome,
+    clienteEndereco:'Retirar na Loja',
+    telefone:f.input.cliente.telefone,
+    itens:f.input.itens,
+    subtotal:10,
+    delivery:{pickup:true},
+    valorFrete:0,
+    formaPagamento:'A combinar',
+  };
+  const postLegacy=async(input)=>{
+    const response=await originalFetch(base+'/pedidos',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(input)});
+    return {status:response.status,data:await response.json()};
+  };
+  const checkout={
+    lojaId:store,
+    checkoutIdentityToken:f.context.token,
+    idempotencyKey:legacy.idempotencyKey,
+    cliente:{id:null,nome:legacy.clienteNome,endereco:legacy.clienteEndereco,telefone:legacy.telefone},
+    itens:legacy.itens,
+    subtotal:10,
+    delivery:legacy.delivery,
+    valorFrete:0,
+    pagamento:{mode:'AGREED_LATER',forma:'A combinar'},
+  };
+
+  const orders=db.collection(`lojas/${store}/pedidos`);
+  const previousOrders=(await orders.get()).size;
+  const previousLinks=links;
+  const previousFreight=freightLookups;
+  assert.equal((await postLegacy({...legacy,idempotencyKey:undefined})).status,400);
+  assert.equal((await postLegacy({...legacy,checkoutIdentityToken:identityToken})).status,403);
+  assert.equal((await postLegacy({...legacy,formaPagamento:'Online'})).status,403);
+  assert.equal((await send({...checkout,pagamento:{mode:'ONLINE_NOW',forma:'Online'}},null)).status,403);
+  assert.equal((await orders.get()).size,previousOrders);
+
+  const attempts=await Promise.all([
+    postLegacy({...legacy,clienteId:customerId,ownerUid:'fixture-operator',origem:'fixture-operator',
+      paymentStatus:'PAID',payment_status:'PAID',paymentMethod:'PIX'}),
+    send({...checkout,origem:'fixture-operator'},null),
+  ]);
+  assert.equal(attempts[0].status,201,JSON.stringify(attempts[0]));
+  assert.equal(attempts[1].status,200,JSON.stringify(attempts[1]));
+  const id=attempts[0].data.id;
+  assert.deepEqual(attempts[0].data,{id});
+  assert.equal(attempts[1].data.id,id);
+  assert.equal((await f.product.get()).get('estoque'),7);
+
+  for(const response of [
+    await postLegacy({...legacy,checkoutIdentityToken:undefined}),
+    await send({...checkout,checkoutIdentityToken:undefined},null),
+  ]) {
+    assert.equal(response.status,403);
+    assert.equal(response.data.code,'CHECKOUT_IDENTITY_REQUIRED');
+    assert.equal(response.data.id,undefined);
+    assert.equal(response.data.total,undefined);
+  }
+  for(const response of [
+    await postLegacy({...legacy,clienteNome:'Outra operação'}),
+    await send({...checkout,cliente:{...checkout.cliente,nome:'Outra operação'}},null),
+  ]) {
+    assert.equal(response.status,409);
+    assert.equal(response.data.code,'CHECKOUT_ATTEMPT_CONFLICT');
+  }
+
+  const otherGuest=await selectIdentity('guest',null,null);
+  assert.equal(otherGuest.status,200);
+  const independent=await postLegacy({...legacy,checkoutIdentityToken:otherGuest.data.token});
+  assert.equal(independent.status,201);
+  assert.notEqual(independent.data.id,id);
+  for(const orderId of [id,independent.data.id]) {
+    const order=(await orders.doc(orderId).get()).data();
+    assert.equal(order.checkoutIdentity.mode,'guest');
+    assert.equal(order.clienteId,null);
+    assert.equal(order.ownerUid,null);
+    assert.equal(order.origem,'Cardapio Online');
+    assert.equal(order.formaPagamento,'A combinar');
+    assert.equal(order.paymentMode,'AGREED_LATER');
+    assert.equal(order.paymentStatus,'PENDING');
+    assert.equal(order.paymentMethod,null);
+    assert.equal(order.paymentId,undefined);
+    assert.equal(order.payment_status,undefined);
+    assert.equal(order.tipoFrete,'retirada');
+    assert.equal(order.valorFrete,0);
+    assert.equal((await db.doc('checkoutPayments/'+orderId).get()).exists,false);
+  }
+  assert.equal((await orders.get()).size,previousOrders+2);
+  assert.equal((await f.product.get()).get('estoque'),6);
+  assert.equal(links,previousLinks);
+  assert.equal(freightLookups,previousFreight);
+
+  const otherStore='legacy-guest-other-store';
+  await db.doc(`lojas/${otherStore}`).set({nome:'Outra loja sintética'});
+  const config=(await db.doc(`lojas/${store}/configuracoes/config`).get()).data();
+  await db.doc(`lojas/${otherStore}/configuracoes/config`).set(config);
+  await db.doc(`lojas/${otherStore}/produtos/${f.product.id}`).set((await f.product.get()).data());
+  const foreign=await postLegacy({...legacy,lojaId:otherStore});
+  assert.equal(foreign.status,403);
+  assert.equal(foreign.data.id,undefined);
+  const other=await selectIdentity('guest',null,null,otherStore);
+  assert.equal(other.status,200);
+  const created=await postLegacy({...legacy,lojaId:otherStore,checkoutIdentityToken:other.data.token});
+  assert.equal(created.status,201);
+  assert.notEqual(created.data.id,id);
+  assert.equal((await db.doc(`lojas/${otherStore}/pedidos/${created.data.id}`).get()).get('lojaId'),otherStore);
+  assert.equal((await orders.doc(created.data.id).get()).exists,false);
+});
+test('GUEST subtotal omitido e explícito recuperam o mesmo pedido e snapshot entre rotas',async()=>{
+  const previousLinks=links;
+  for(const firstRoute of ['legacy','checkout','concurrent','legacy-snapshot']) {
+    const {input,product}=await guestFixture();
+    const checkout={...input,cliente:{id:null,nome:input.cliente.nome,endereco:input.cliente.endereco,telefone:input.cliente.telefone},
+      distanciaFreteKm:2};
+    const legacy={lojaId:store,checkoutIdentityToken:checkout.checkoutIdentityToken,idempotencyKey:checkout.idempotencyKey,
+      clienteNome:checkout.cliente.nome,clienteEndereco:checkout.cliente.endereco,telefone:checkout.cliente.telefone,
+      itens:checkout.itens,delivery:checkout.delivery,valorFrete:checkout.valorFrete,distanciaFreteKm:2};
+    const postLegacy=async(payload=legacy)=>{
+      const response=await originalFetch(base+'/pedidos',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+      return {status:response.status,data:await response.json()};
+    };
+    const orders=db.collection(`lojas/${store}/pedidos`);
+    const beforeCount=(await orders.count().get()).data().count;
+    let legacyResult,checkoutResult;
+    if(firstRoute==='legacy' || firstRoute==='legacy-snapshot') {
+      legacyResult=await postLegacy();
+      assert.equal(legacyResult.status,201,JSON.stringify(legacyResult));
+      if(firstRoute==='legacy-snapshot') {
+        // A persisted order from the previous implementation hashed zero for legacy omission.
+        const previousData={cliente:{...checkout.cliente,telefone:'62999991234'},itens:checkout.itens,cupom:null,
+          subtotal:0,delivery:checkout.delivery,descontoInformado:0,paymentMode:'AGREED_LATER'};
+        const previousFingerprint=require('node:crypto').createHash('sha256').update(JSON.stringify(previousData)).digest('hex');
+        const ref=orders.doc(legacyResult.data.id);
+        const historical=(await ref.get()).data();
+        await db.doc('checkoutPayments/_confirmations/orders/'+ref.id).delete();
+        await ref.delete();
+        await ref.create({...historical,checkoutFingerprint:previousFingerprint});
+      }
+      checkoutResult=await send(checkout,null);
+    } else if(firstRoute==='checkout') {
+      checkoutResult=await send(checkout,null);
+      legacyResult=await postLegacy();
+    } else {
+      [legacyResult,checkoutResult]=await Promise.all([postLegacy(),send(checkout,null)]);
+    }
+    assert.equal(legacyResult.status,201,JSON.stringify(legacyResult));
+    assert.equal(checkoutResult.status,200,JSON.stringify(checkoutResult));
+    const id=legacyResult.data.id;
+    assert.deepEqual(legacyResult.data,{id});
+    assert.equal(checkoutResult.data.id,id);
+    const ref=orders.doc(id);
+    const saved=(await ref.get()).data();
+    assert.equal(saved.subtotal,10);
+    assert.equal(saved.total,14);
+    assert.equal(saved.frete,4);
+    assert.equal(saved.distanciaFreteKm,2);
+    assert.equal(saved.freteConfiguracao.valorPorKm,2);
+    assert.equal(saved.paymentStatus,'PENDING');
+    assert.equal(saved.paymentMethod,null);
+    assert.equal((await db.doc('checkoutPayments/'+id).get()).exists,false);
+    assert.equal((await product.get()).get('estoque'),7);
+
+    for(const response of [
+      await send({...checkout,subtotal:10.01},null),
+      await postLegacy({...legacy,subtotal:0}),
+      await postLegacy({...legacy,subtotal:null}),
+      await postLegacy({...legacy,subtotal:'inválido'}),
+      await send({...checkout,itens:[{...checkout.itens[0],quantity:2}]},null),
+    ]) {
+      assert.equal(response.status,409);
+      assert.equal(response.data.code,'CHECKOUT_ATTEMPT_CONFLICT');
+    }
+
+    const configRef=db.doc(`lojas/${store}/configuracoes/config`);
+    const config=(await configRef.get()).data();
+    const freightBeforeReplay=freightLookups;
+    try {
+      await configRef.update({'frete.valorPorKm':9});
+      await product.update({preco:30,estoque:0});
+      const replay=await send(checkout,null);
+      assert.equal(replay.status,200,JSON.stringify(replay));
+      assert.deepEqual(replay.data,checkoutResult.data);
+      assert.deepEqual(await postLegacy(),{status:201,data:{id}});
+      assert.equal((await product.get()).get('estoque'),0);
+      assert.equal(freightLookups,freightBeforeReplay);
+      assert.deepEqual((await ref.get()).data(),saved);
+      assert.equal((await orders.count().get()).data().count,beforeCount+1);
+    } finally {
+      await configRef.set(config);
+    }
+  }
+  assert.equal(links,previousLinks);
+});
+
+test('GUEST recupera a confirmação original após edição administrativa autorizada',async()=>{
+  const staffUid=customerId.slice('http-customer-'.length);
+  const staff=db.doc('users/'+staffUid);
+  await staff.set({role:'gerente',ativo:true,lojaIds:[store],permissions:{pedidos:true}});
+  try {
+    for(const {quantity,discount,historical} of [
+      {quantity:2,discount:0},{quantity:1,discount:2},{quantity:2,discount:0,historical:true},
+    ]) {
+      const {input,product}=await guestFixture();
+      const checkout={...input,cliente:{id:null,nome:input.cliente.nome,endereco:input.cliente.endereco,telefone:input.cliente.telefone},
+        distanciaFreteKm:2};
+      const original=await send(checkout,null);
+      assert.equal(original.status,200,JSON.stringify(original));
+      const id=original.data.id;
+      const order=db.doc(`lojas/${store}/pedidos/${id}`);
+      const confirmation=db.doc('checkoutPayments/_confirmations/orders/'+id);
+      const originalConfirmation=(await confirmation.get()).data();
+      if(historical) {
+        const fixture=(await order.get()).data();
+        await confirmation.delete();
+        await order.delete();
+        await order.create(fixture);
+        assert.deepEqual(await send(checkout,null),original);
+      }
+      const edit={
+        orderId:id,storeId:store,requestId:require('node:crypto').randomUUID(),
+        expectedRevision:0,mode:'FULL',patch:{status:'Pendente',itens:[{...checkout.itens[0],quantity}],desconto:discount},
+      };
+      const editOrder=async(data)=>{
+        const response=await originalFetch(base+'/adminOrderSave',{method:'POST',
+          headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({data})});
+        return {status:response.status,data:await response.json()};
+      };
+      const edited=await editOrder(edit);
+      assert.equal(edited.status,200,JSON.stringify(edited));
+      assert.equal(edited.data.result.revision,1);
+      const current=(await order.get()).data();
+      assert.equal(current.subtotal,10*quantity);
+      assert.equal(current.desconto,discount);
+      assert.equal(current.total,10*quantity-discount+4);
+      assert.equal((await product.get()).get('estoque'),8-quantity);
+      const freightBeforeReplay=freightLookups;
+      const replay=await send(checkout,null);
+      if(historical) {
+        assert.equal(replay.status,409);
+        assert.equal(replay.data.code,'CHECKOUT_ATTEMPT_CONFLICT');
+        assert.match(replay.data.message,/confirmação original não está disponível/);
+        assert.equal(replay.data.id,undefined);
+        assert.equal(replay.data.total,undefined);
+      } else {
+        assert.equal(replay.status,200,JSON.stringify(replay));
+        assert.deepEqual(replay.data,original.data);
+      }
+      const legacy=await originalFetch(base+'/pedidos',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+        ...checkout,subtotal:undefined,clienteNome:checkout.cliente.nome,clienteEndereco:checkout.cliente.endereco,
+        telefone:checkout.cliente.telefone,
+      })});
+      if(historical) {
+        assert.equal(legacy.status,409);
+        assert.equal((await legacy.json()).code,'CHECKOUT_ATTEMPT_CONFLICT');
+      } else {
+        assert.equal(legacy.status,201);
+        assert.deepEqual(await legacy.json(),{id});
+      }
+      assert.equal((await send({...checkout,subtotal:20},null)).status,409);
+      assert.equal((await send({...checkout,itens:[{...checkout.itens[0],quantity:2}]},null)).status,409);
+      const forbidden=await editOrder({...edit,expectedRevision:1,requestId:require('node:crypto').randomUUID(),
+        patch:{...edit.patch,checkoutConfirmation:{total:0}}});
+      assert.equal(forbidden.status,400,JSON.stringify(forbidden));
+      assert.equal(forbidden.data.error.status,'INVALID_ARGUMENT');
+      assert.equal(originalConfirmation.schemaVersion,1);
+      assert.equal(originalConfirmation.response.total,original.data.total);
+      assert.deepEqual((await confirmation.get()).data(),historical?undefined:originalConfirmation);
+      assert.deepEqual((await order.get()).data(),current);
+      assert.equal((await product.get()).get('estoque'),8-quantity);
+      assert.equal(freightLookups,freightBeforeReplay);
+    }
+  } finally {
+    await staff.delete();
+  }
+});
+
 test('GUEST combinar usa só contato informado: telefone consistente, sem Customer/owner/alias ou dados privados',async()=>{
   const f=await guestFixture(),customer=db.doc('clientes/'+customerId),before=(await customer.get()).data();
   const count=(await db.collection('clientes').get()).size,identities=(await db.collection('customerAuthIdentities').get()).size,prior=links;
@@ -747,5 +1107,263 @@ test('HTTP distingue loja fechada de configuração operacional indisponível',a
     assert.equal(links,previousLinks);
   } finally {
     await configRef.set(originalConfig);
+  }
+});
+
+test('confirmação HTTP avulsa persiste o ponto legado de entrega',async()=>{
+  const {GoogleAuth}=require('google-auth-library');
+  const previousProvider=process.env.FREIGHT_DISTANCE_PROVIDER;
+  const previousGetClient=GoogleAuth.prototype.getClient;
+  const previousGetProjectId=GoogleAuth.prototype.getProjectId;
+  const providerFetch=global.fetch;
+  const destinations=[];
+  const point={lat:-16.1,lng:-49.2};
+  const address='Rua sintetica';
+  delete process.env.FREIGHT_DISTANCE_PROVIDER;
+  GoogleAuth.prototype.getClient=async()=>({getAccessToken:async()=>({token:'synthetic-adc'})});
+  GoogleAuth.prototype.getProjectId=async()=> 'demo-doceria-checkout';
+  global.fetch=async(url,options)=>{
+    assert.equal(options.headers.Authorization,'Bearer synthetic-adc');
+    if (url.startsWith('https://geocode.googleapis.com/v4/geocode/')) {
+      return new Response(JSON.stringify({results:[{
+        placeId:'same-property',types:['street_address'],location:{latitude:-16.1001,longitude:-49.2},
+      }]}));
+    }
+    assert.equal(url,'https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix');
+    destinations.push(JSON.parse(options.body).destinations[0].waypoint);
+    return new Response(JSON.stringify([{condition:'ROUTE_EXISTS',distanceMeters:3271}]));
+  };
+  try {
+    const f=await guestFixture();
+    const response=await originalFetch(base+'/frete/calcular?lojaId='+store,{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({clienteEndereco:address,checkoutIdentityToken:f.context.token}),
+    });
+    assert.equal(response.status,200);
+    const quote=await response.json();
+    assert.equal(quote.valorFrete,6.54);
+    const order=await send({...f.input,cliente:{...f.input.cliente,endereco:address},
+      deliveryPoint:undefined,delivery:{pickup:false,...point},
+      valorFrete:quote.valorFrete,distanciaFreteKm:quote.distanciaKm,whatsappConsent:{accepted:false,version:'order-confirmation-v1'}},null);
+    assert.equal(order.status,200,JSON.stringify(order.data));
+    assert.equal(order.data.frete,6.54);
+    const saved=(await db.doc('lojas/'+store+'/pedidos/'+order.data.id).get()).data();
+    assert.equal(saved.distanciaFreteKm,3.271);
+    assert.deepEqual(saved.checkoutIdentity.deliveryDestination,{address,point});
+    assert.deepEqual(destinations.at(-1)?.location?.latLng,{latitude:point.lat,longitude:point.lng});
+  } finally {
+    if (previousProvider === undefined) delete process.env.FREIGHT_DISTANCE_PROVIDER;
+    else process.env.FREIGHT_DISTANCE_PROVIDER=previousProvider;
+    GoogleAuth.prototype.getClient=previousGetClient;
+    GoogleAuth.prototype.getProjectId=previousGetProjectId;
+    global.fetch=providerFetch;
+  }
+});
+
+test('cotação e confirmação HTTP usam o ponto do mapa no Routes com ADC',async()=>{
+  const {GoogleAuth}=require('google-auth-library');
+  const previousProvider=process.env.FREIGHT_DISTANCE_PROVIDER;
+  const previousGetClient=GoogleAuth.prototype.getClient;
+  const previousGetProjectId=GoogleAuth.prototype.getProjectId;
+  const providerFetch=global.fetch;
+  const destinations=[];
+  delete process.env.FREIGHT_DISTANCE_PROVIDER;
+  GoogleAuth.prototype.getClient=async()=>({getAccessToken:async()=>({token:'synthetic-adc'})});
+  GoogleAuth.prototype.getProjectId=async()=> 'demo-doceria-checkout';
+  global.fetch=async(url,options)=>{
+    if (url.startsWith('https://geocode.googleapis.com/v4/geocode/')) {
+      assert.equal(options.headers.Authorization,'Bearer synthetic-adc');
+      const path=decodeURIComponent(new URL(url).pathname);
+      const placeId=path.includes('distante') || path.includes('/location/-16.3,') ? 'other-property' : 'same-property';
+      return new Response(JSON.stringify({results:[{placeId,types:['street_address']}]}));
+    }
+    assert.equal(url,'https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix');
+    assert.equal(options.headers.Authorization,'Bearer synthetic-adc');
+    const point=JSON.parse(options.body).destinations[0].waypoint.location.latLng;
+    destinations.push(point);
+    return new Response(JSON.stringify([{condition:'ROUTE_EXISTS',distanceMeters:point.latitude === -16.1 ? 3271 : 5000}]));
+  };
+  try {
+    const f=await guestFixture();
+    const quotePoint=async (deliveryPoint, checkoutIdentityToken=f.context.token)=> {
+      const response=await originalFetch(base+'/frete/calcular?lojaId='+store,{method:'POST',
+        headers:{'Content-Type':'application/json'},body:JSON.stringify({clienteEndereco:'Rua sintetica',deliveryPoint,checkoutIdentityToken})});
+      return {status:response.status,quote:await response.json()};
+    };
+    const point={lat:-16.1,lng:-49.2};
+    assert.equal((await quotePoint(point,null)).status,403);
+    const {status,quote}=await quotePoint(point);
+    assert.equal(status,200);
+    assert.equal(quote.distanciaKm,3.271);
+    assert.equal(quote.valorFrete,6.54);
+    assert.equal((await quotePoint({lat:-16.2,lng:-49.2})).quote.valorFrete,10);
+    assert.equal((await quotePoint({lat:91,lng:-49.2})).status,409);
+    const request={...f.input,cliente:{...f.input.cliente,endereco:'Rua sintetica'},
+      delivery:{pickup:false,...point},deliveryPoint:point,valorFrete:quote.valorFrete,distanciaFreteKm:quote.distanciaKm};
+    const incompatible=await send({...request,cliente:{...request.cliente,endereco:'Rua distante'}},null);
+    assert.equal(incompatible.status,409,JSON.stringify(incompatible.data));
+    assert.equal((await f.product.get()).get('estoque'),8);
+    const moved={lat:-16.3,lng:-49.2};
+    const changedPoint=await send({...request,deliveryPoint:moved,delivery:{pickup:false,...moved}},null);
+    assert.equal(changedPoint.status,409);
+    const otherEntrance={lat:-16.2,lng:-49.2};
+    const stalePrice=await send({...request,deliveryPoint:otherEntrance,delivery:{pickup:false,...otherEntrance}},null);
+    assert.equal(stalePrice.status,409);
+    const order=await send(request,null);
+    assert.equal(order.status,200,JSON.stringify(order.data));
+    assert.equal(order.data.frete,6.54);
+    const saved=(await db.doc('lojas/'+store+'/pedidos/'+order.data.id).get()).data();
+    assert.equal(saved.distanciaFreteKm,3.271);
+    assert.deepEqual(saved.checkoutIdentity.deliveryDestination,{address:'Rua sintetica',point});
+    assert.equal(saved.clienteEndereco,'Rua sintetica');
+    const staff=db.doc('users/'+customerId.slice('http-customer-'.length));
+    await staff.set({role:'gerente',ativo:true,lojaIds:[store],permissions:{pedidos:true}});
+    try {
+      const edited=await originalFetch(base+'/adminOrderSave',{method:'POST',
+        headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
+        body:JSON.stringify({data:{orderId:order.data.id,storeId:store,requestId:require('node:crypto').randomUUID(),
+          expectedRevision:0,mode:'FULL',patch:{status:'Pendente',itens:[{...request.itens[0],quantity:2}],desconto:0}}})});
+      assert.equal(edited.status,200,await edited.text());
+      assert.deepEqual(await send(request,null),order);
+      const editedOrder=(await db.doc('lojas/'+store+'/pedidos/'+order.data.id).get()).data();
+      assert.equal(editedOrder.subtotal,20);
+      assert.deepEqual(editedOrder.checkoutIdentity.deliveryDestination,saved.checkoutIdentity.deliveryDestination);
+    } finally { await staff.delete(); }
+    assert.deepEqual(destinations,[
+      {latitude:-16.1,longitude:-49.2},{latitude:-16.2,longitude:-49.2},
+      {latitude:-16.2,longitude:-49.2},{latitude:-16.1,longitude:-49.2},
+    ]);
+  } finally {
+    process.env.FREIGHT_DISTANCE_PROVIDER=previousProvider;
+    GoogleAuth.prototype.getClient=previousGetClient;
+    GoogleAuth.prototype.getProjectId=previousGetProjectId;
+    global.fetch=providerFetch;
+  }
+});
+
+test('checkout V2: novos valores exigem aceite e retry preserva o pedido', async () => {
+  const f = await guestFixture();
+  const request = {...f.input, delivery: {pickup: false},
+    whatsappConsent: {accepted: false, version: 'order-confirmation-v1'},
+    acceptedQuote: {freightMode: 'PRICED', freightCents: 400, subtotalCents: 1000, discountCents: 0, totalCents: 1400}};
+  const post = async (payload, route = '/checkout/v2/confirmar') => {
+    const result = await originalFetch(base + route, {method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+    return {status: result.status, data: await result.json()};
+  };
+  const linksBefore = links;
+  const orderCount = async () => (await db.collection('lojas').doc(store).collection('pedidos').get()).size;
+  const countBefore = await orderCount();
+  for (const quote of [
+    {...request.acceptedQuote, totalCents: 1300},
+    {...request.acceptedQuote, freightMode: 'AGREED_LATER'},
+    {...request.acceptedQuote, subtotalCents: 1100, discountCents: 100},
+  ]) {
+    const rejected = await post({...request, acceptedQuote: quote});
+    assert.equal(rejected.status, 409, JSON.stringify(rejected.data));
+    assert.equal((await f.product.get()).get('estoque'), 8);
+    assert.equal(await orderCount(), countBefore);
+  }
+  const original = await post(request);
+  assert.equal(original.status, 200, JSON.stringify(original.data));
+  assert.equal(original.data.total, 14);
+  assert.deepEqual(await post(request), original);
+  assert.equal((await f.product.get()).get('estoque'), 7);
+  assert.equal(await orderCount(), countBefore + 1);
+  const next = {...request, idempotencyKey: require('node:crypto').randomUUID()};
+  const priorProject = process.env.GCLOUD_PROJECT;
+  const priorPause = process.env.DEV_CHECKOUT_PAUSE;
+  const beforeMaps = freightLookups;
+  try {
+    // Only the handler's configuration changes; Firestore and Auth remain on the demo emulators.
+    process.env.GCLOUD_PROJECT = 'crmdoceria-9959e';
+    process.env.DEV_CHECKOUT_PAUSE = 'all';
+    assert.deepEqual(await post(request), original);
+    for (const route of ['/checkout/v2/confirmar', '/checkout/confirmar', '/pedidos']) {
+      const paused = await post(next, route);
+      assert.equal(paused.status, 503, JSON.stringify(paused.data));
+      assert.equal(paused.data.code, 'CHECKOUT_PAUSED');
+    }
+    assert.equal(freightLookups, beforeMaps);
+    assert.equal(await orderCount(), countBefore + 1);
+    assert.equal((await f.product.get()).get('estoque'), 7);
+    process.env.DEV_CHECKOUT_PAUSE = 'legacy';
+    for (const route of ['/checkout/confirmar', '/pedidos']) {
+      const paused = await post(next, route);
+      assert.equal(paused.status, 503, JSON.stringify(paused.data));
+      assert.match(paused.data.message, /mesma aba/);
+    }
+    assert.deepEqual(await post(request, '/checkout/confirmar'), original);
+    assert.equal((await post(next)).status, 200);
+    process.env.GCLOUD_PROJECT = priorProject;
+    const outsideDev = {...next,idempotencyKey: require('node:crypto').randomUUID()};
+    assert.equal((await post(outsideDev, '/checkout/confirmar')).status, 200);
+  } finally {
+    process.env.GCLOUD_PROJECT = priorProject;
+    if (priorPause === undefined) delete process.env.DEV_CHECKOUT_PAUSE;
+    else process.env.DEV_CHECKOUT_PAUSE = priorPause;
+  }
+  assert.equal(await orderCount(), countBefore + 3);
+  assert.equal((await f.product.get()).get('estoque'), 5);
+  assert.equal(links, linksBefore);
+});
+
+test('checkout V2: ponte preserva replay e ponto ao voltar o provedor de rotas', async () => {
+  const {GoogleAuth}=require('google-auth-library');
+  const previousProvider=process.env.FREIGHT_DISTANCE_PROVIDER;
+  const previousFetch=global.fetch;
+  const previousGetClient=GoogleAuth.prototype.getClient;
+  const previousGetProjectId=GoogleAuth.prototype.getProjectId;
+  const point={lat:-16.1,lng:-49.2};
+  const destinations=[];
+  try {
+    process.env.FREIGHT_DISTANCE_PROVIDER='routes';
+    GoogleAuth.prototype.getClient=async()=>({getAccessToken:async()=>({token:'synthetic-adc'})});
+    GoogleAuth.prototype.getProjectId=async()=> 'demo-doceria-checkout';
+    global.fetch=async (url, options)=>{
+      if (url.startsWith('https://geocode.googleapis.com/')) return new Response(JSON.stringify({results:[{placeId:'fixture-address',types:['street_address']}]}));
+      if (url.startsWith('https://routes.googleapis.com/')) {
+        const p=JSON.parse(options.body).destinations[0].waypoint.location.latLng;
+        destinations.push(['routes',p.latitude,p.longitude]);
+        return new Response(JSON.stringify([{condition:'ROUTE_EXISTS',distanceMeters:2000}]));
+      }
+      if (url.startsWith('https://maps.googleapis.com/maps/api/distancematrix/json?')) {
+        const coordinates=new URL(url).searchParams.get('destinations').split(',').map(Number);
+        destinations.push(['legacy',...coordinates]);
+        return new Response(JSON.stringify({status:'OK',rows:[{elements:[{status:'OK',distance:{value:3000}}]}]}));
+      }
+      return previousFetch(url, options);
+    };
+    const f=await guestFixture();
+    const input={...f.input, deliveryPoint:point, delivery:{pickup:false,...point},
+      whatsappConsent:{accepted:false,version:'order-confirmation-v1'},
+      acceptedQuote:{freightMode:'PRICED',freightCents:400,subtotalCents:1000,discountCents:0,totalCents:1400}};
+    const post=async payload=>{
+      const response=await originalFetch(base+'/checkout/v2/confirmar',{method:'POST',
+        headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+      return {status:response.status,data:await response.json()};
+    };
+    const first=await post(input);
+    assert.equal(first.status,200,JSON.stringify(first.data));
+    assert.equal(first.data.total,14);
+    process.env.FREIGHT_DISTANCE_PROVIDER='legacy';
+    assert.deepEqual(await post(input),first);
+    assert.deepEqual(destinations,[['routes',point.lat,point.lng]]);
+    const next={...input,idempotencyKey:require('node:crypto').randomUUID()};
+    const priorQuote=await post(next);
+    assert.equal(priorQuote.status,409,JSON.stringify(priorQuote.data));
+    assert.equal((await f.product.get()).get('estoque'),7);
+    const refreshed=await post({...next,valorFrete:6,acceptedQuote:{...input.acceptedQuote,freightCents:600,totalCents:1600}});
+    assert.equal(refreshed.status,200,JSON.stringify(refreshed.data));
+    assert.equal(refreshed.data.total,16);
+    assert.notEqual(refreshed.data.id,first.data.id);
+    assert.equal((await f.product.get()).get('estoque'),6);
+    assert.deepEqual(destinations,[['routes',point.lat,point.lng],['legacy',point.lat,point.lng],['legacy',point.lat,point.lng]]);
+  } finally {
+    if(previousProvider===undefined) delete process.env.FREIGHT_DISTANCE_PROVIDER;
+    else process.env.FREIGHT_DISTANCE_PROVIDER=previousProvider;
+    GoogleAuth.prototype.getClient=previousGetClient;
+    GoogleAuth.prototype.getProjectId=previousGetProjectId;
+    global.fetch=previousFetch;
   }
 });

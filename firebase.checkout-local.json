@@ -1,10 +1,12 @@
 {
   "firestore": {"rules": "firestore.rules", "indexes": "firestore.indexes.json"},
+  "storage": {"rules": "storage.rules", "predeploy": "node scripts/assert-dev-deploy.cjs"},
   "functions": {"source": "functions"},
   "hosting": {"public": "crm/public", "cleanUrls": true},
   "emulators": {
     "auth": {"host": "127.0.0.1", "port": 9099},
     "firestore": {"host": "127.0.0.1", "port": 8080},
+    "storage": {"host": "127.0.0.1", "port": 9199},
     "functions": {"host": "127.0.0.1", "port": 5001},
     "hosting": {"host": "127.0.0.1", "port": 5000},
     "ui": {"enabled": false},

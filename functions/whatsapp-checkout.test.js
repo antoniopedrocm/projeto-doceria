@@ -49,6 +49,7 @@ const runCheckout = async (phone, consent, {freightConfig = {}, checkout = {}} =
   const context = {
     app: {post: (_, fn) => {handler = fn;}}, buildCheckoutWhatsApp, ...core,
     CHECKOUT_MODES: {GUEST:'guest',PHONE:'legacy_phone',STRONG:'strong_auth'},
+    checkoutIdentities: {read: async () => ({mode:'legacy_phone',revision:1})},
     // Trusted distance double, independent of the production browser/provider.
     resolveFreightDistance: async () => checkout.distanciaFreteKm ?? 2,
     requireStoreId: () => 'loja-teste', getStoreConfigDoc: () => ref('config'), assertStoreOpen: () => {}, assertFulfillment: async () => {},
@@ -76,6 +77,7 @@ const runCheckout = async (phone, consent, {freightConfig = {}, checkout = {}} =
     return res;
   }};
   await handler({headers: {}, body: {
+    checkoutIdentityToken: 'fixture-context',
     cliente: {nome: 'Cliente teste', telefone: phone, endereco: 'Rua teste'}, itens: [{produtoId: 'bolo', nome: 'Bolo', quantity: 2, preco: 10}],
     subtotal: 20, distanciaFreteKm: 2, valorFrete: 5, whatsappConsent: consent,
     whatsappConfirmation: {phoneE164: '+5511999999999', consent: {granted: true}},

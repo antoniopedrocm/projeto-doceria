@@ -5,22 +5,25 @@ const path = require('node:path');
 const vm = require('node:vm');
 const {quoteFreight} = require('./freight-core');
 
-for (const page of ['matriz', 'garavelo', 'festa']) {
-  const html = fs.readFileSync(path.join(__dirname, `../crm/public/cardapio-${page}.html`), 'utf8');
+for (const page of ['', 'matriz', 'garavelo', 'festa']) {
+  const html = fs.readFileSync(path.join(__dirname, `../crm/public/cardapio${page ? '-' + page : ''}.html`), 'utf8');
   test(`${page}: revalidação final usa endereço do pedido e atualiza distância/valor oficiais`, async () => {
-    const start = html.indexOf('async function revalidateCheckoutBeforeFinalSubmit(clientInfo)');
-    const end = html.indexOf('function persistCheckoutState()', start);
+    const start = html.indexOf('async function revalidateCheckoutBeforeFinalSubmit(clientInfo, deliveryPoint)');
+    const end = html.indexOf('const invalidateCheckoutFreight', start);
     const calls = [];
     const context = {window: {distanciaFreteKm: 0, valorFrete: 0},
-      API_BASE_URL: 'https://example.test', STORE_ID: `${page}-store`, appliedCupom: null,
+      API_BASE_URL: 'https://example.test', STORE_ID: `${page}-store`, appliedCupom: null, savedAddressFields: () => ({}),
+      checkoutIdentity: {get: () => ({token:'fixture-context'})},
+      applyCheckoutFreight: quote => Object.assign(context.window, {valorFrete:quote.valorFrete, distanciaFreteKm:quote.distanciaKm}),
       ensureCheckoutNotBlocked: () => {}, updateAllSummaries: () => {},
       revalidateCartProductsBeforeSubmit: async () => {},
       fetch: async (url, options) => {calls.push({url, data: JSON.parse(options.body)});
         return {ok: true, json: async () => ({valorFrete: 4, distanciaKm: 2, freteACombinar: false})};},
     };
     vm.runInNewContext(html.slice(start, end), context);
-    await context.revalidateCheckoutBeforeFinalSubmit({clienteEndereco: 'Rua teste'});
-    assert.deepEqual(calls[0].data, {clienteEndereco: 'Rua teste'});
+    const deliveryPoint = {lat:-16.7,lng:-49.4};
+    await context.revalidateCheckoutBeforeFinalSubmit({clienteEndereco: 'Rua teste'}, deliveryPoint);
+    assert.deepEqual(calls[0].data, {clienteEndereco: 'Rua teste', checkoutIdentityToken:'fixture-context', deliveryPoint});
     assert.ok(calls[0].url.includes(`lojaId=${page}-store`));
     assert.equal(context.window.valorFrete, 4);
     assert.equal(context.window.distanciaFreteKm, 2);
@@ -32,7 +35,7 @@ for (const page of ['matriz', 'garavelo', 'festa']) {
     }
   });
 
-  test(`${page}: mantém a distância do Google e solicita cotação da loja ao backend`, async () => {
+  test(`${page}: envia o ponto confirmado e usa distância e tarifa do backend`, async () => {
     const start = html.indexOf('async function calcularFreteParaEndereco(destinoLatLng)');
     const end = html.indexOf('window.calcularFreteParaEndereco = calcularFreteParaEndereco;', start);
     assert.ok(start > 0 && end > start);
@@ -43,19 +46,12 @@ for (const page of ['matriz', 'garavelo', 'festa']) {
       window: {
         dadosFrete: config, freteACombinar: false,
         API_BASE_URL: 'https://example.invalid', STORE_ID: `${page}-store`,
-        aguardarGoogleMaps: async () => undefined,
       },
-      google: {maps: {
-        DistanceMatrixService: class {getDistanceMatrix(_options, callback) {
-          callback({rows: [{elements: [{status: 'OK', distance: {value: 2500}}]}]}, 'OK');
-        }},
-        TravelMode: {DRIVING: 'DRIVING'}, UnitSystem: {METRIC: 'METRIC'},
-      }},
       fetch: async (url, options) => {
         calls.push({url, body: JSON.parse(options.body)});
         return {ok: true, json: async () => ({
-          ...quoteFreight({config, distanceKm: JSON.parse(options.body).distanciaKm}),
-          distanciaKm: JSON.parse(options.body).distanciaKm,
+          ...quoteFreight({config, distanceKm: 2.5}),
+          distanciaKm: 2.5,
         })};
       },
     };
@@ -64,7 +60,7 @@ for (const page of ['matriz', 'garavelo', 'festa']) {
     const result = await context.calcularFreteParaEndereco({lat: -16.7, lng: -49.4});
     assert.equal(result.distanciaKm, 2.5);
     assert.equal(result.valorFrete, 8);
-    assert.deepEqual(calls[0].body, {distanciaKm: 2.5});
+    assert.deepEqual(calls[0].body, {deliveryPoint:{lat:-16.7,lng:-49.4}});
     assert.ok(calls[0].url.includes(`lojaId=${page}-store`));
     assert.ok(html.includes('window.API_BASE_URL = API_BASE_URL;'));
   });
@@ -95,17 +91,17 @@ for (const page of ['matriz', 'garavelo', 'festa']) {
     const result = await context.calcularFreteParaEndereco({lat: -16.68, lng: -49.28});
     assert.equal(result.valorFrete, 12.38);
     assert.equal(result.distanciaKm, 6.191);
-    assert.deepEqual(calls[0].body, {clienteLat: -16.68, clienteLng: -49.28});
+    assert.deepEqual(calls[0].body, {deliveryPoint:{lat:-16.68,lng:-49.28}});
     assert.ok(calls[0].url.includes(`lojaId=${page}-store`));
   });
 
-  test(`${page}: bloqueia origem inválida antes da chamada ao Google`, async () => {
+  test(`${page}: reporta a origem inválida validada pelo backend`, async () => {
     const start = html.indexOf('async function calcularFreteParaEndereco(destinoLatLng)');
     const end = html.indexOf('window.calcularFreteParaEndereco = calcularFreteParaEndereco;', start);
     const context = {
       publicStore: {pickup:{enabled:true},delivery:{available:true}},
       window: {dadosFrete: {lat: '-16.64464130924753', lng: '-4932489499913069'}, freteACombinar: false},
-      google: {maps: {}},
+      fetch: async () => ({ok:false, json:async()=>({message:"Coordenadas da loja inválidas"})}),
     };
     context.window.google = context.google;
     vm.runInNewContext(html.slice(start, end), context);
@@ -118,6 +114,9 @@ for (const page of ['matriz', 'garavelo', 'festa']) {
     const end = html.indexOf('window.updateGuestShippingAndSummary = updateGuestShippingAndSummary;', start);
     const messages = [];
     const window = {
+      invalidateCheckoutFreight(){this.guestFreightGeneration=(this.guestFreightGeneration || 0)+1;},
+      applyCheckoutFreight(quote){this.valorFrete=quote.valorFrete;this.distanciaFreteKm=quote.distanciaKm;},
+      updateAllSummaries(){},
       freteACombinar: false,
       aguardarGoogleMaps: async () => undefined,
       calcularFreteParaEndereco: async () => ({valorFrete: 8, freteACombinar: false, distanciaKm: 2.5}),
@@ -131,7 +130,7 @@ for (const page of ['matriz', 'garavelo', 'festa']) {
       publicStore: {pickup:{enabled:true},delivery:{available:true}},
       window,
       normalizeGuestLatLng: (value) => value,
-      document: {getElementById: () => ({textContent: ''})},
+      document: {getElementById: () => ({value: 'delivery'})},
       console,
     };
     vm.runInNewContext(html.slice(start, end), context);
@@ -163,7 +162,11 @@ for (const page of ['matriz', 'garavelo', 'festa']) {
       calcularFreteParaEndereco: async () => ({valorFrete: 8, distanciaKm: 2.5, freteACombinar: false}),
     };
     const modal = {classList: {add() {}, remove() {}}};
-    const ctx = {publicStore:{delivery:{available:true}},window, currentClient: {id: 'test', nome: 'Teste', telefone: '62999999999'},
+    const ctx = {addressSelectionGeneration:0, CHECKOUT_MODES:{PHONE:'legacy_phone'},
+      checkoutIdentity:{get:()=>({mode:'strong'})},
+      invalidateCheckoutFreight(){window.guestFreightGeneration=(window.guestFreightGeneration || 0)+1;},
+      applyCheckoutFreight(quote){window.valorFrete=quote.valorFrete;window.distanciaFreteKm=quote.distanciaKm;},
+      publicStore:{delivery:{available:true}},window, currentClient: {id: 'test', nome: 'Teste', telefone: '62999999999'},
       selectedAddressText: {}, addressManagementModal: modal, paymentModal: modal,
       updateAllSummaries() {}, persistCheckoutState() {}, clearCheckoutBlockingIssue() {},
       showToast: (m) => messages.push(m), freightDisplayValue: () => 'R$ 8,00', console,
@@ -189,7 +192,7 @@ for (const page of ['matriz', 'garavelo', 'festa']) {
       currentLatLng: {lat: -16.6, lng: -49.3},
     };
     const modal = {classList: {add() {}, remove() {}}};
-    const pickupContext = {
+    const pickupContext = {invalidateCheckoutFreight(){},
       publicStore:{pickup:{enabled:true}},
       window,
       currentClient: {id: 'cliente', nome: 'Cliente', telefone: '62999999999'},

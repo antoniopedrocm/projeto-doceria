@@ -50,5 +50,11 @@
       "last 1 firefox version",
       "last 1 safari version"
     ]
+  },
+  "overrides": {
+    "proxy-addr": "2.0.8",
+    "websocket-driver": "0.7.5",
+    "protobufjs": "7.6.5",
+    "shell-quote": "1.11.0"
   }
 }

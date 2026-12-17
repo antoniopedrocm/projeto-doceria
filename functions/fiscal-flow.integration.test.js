@@ -206,6 +206,7 @@ test('real Firestore reserves unique numbers for concurrent new drafts and one r
 });
 
 test('prévia fiscal conserva destinatário do pedido e permite conferência manual do cadastro operacional', async () => {
+  const sentBefore = transmissions.length;
   const {OPERATIONAL_PROFILES, sanitizeOperationalPatch} = require('./crm-operational-contact');
   const {key} = require('./customer-store-relationship');
   const contact = sanitizeOperationalPatch({nome: 'Contato da loja', cpf: '04.252.011/0001-10',
@@ -245,5 +246,5 @@ test('prévia fiscal conserva destinatário do pedido e permite conferência man
   assert.equal(checked.preview.customer.document,'04252011000110');
   assert.equal(checked.preview.customer.address.cityCode,'5201108');
   assert.deepEqual((await orderRef.get()).data(),order);
-  assert.ok(transmissions.every(request => request.path === '/validate'));
+  assert.ok(transmissions.slice(sentBefore).every(request => request.path === '/validate'));
 });

@@ -40,6 +40,13 @@ test('mudança legítima de cliente manual mantém referência original e histó
   assert.equal(order.clienteEndereco,'Endereço fixture');
   assert.equal(order.telefone,'fixture-phone');
   assert.equal(order.originalCustomerId,'legacy-customer');
+  const deliveryDestination={address:'Estrada fixture, S/N',point:{lat:-16.7,lng:-49.3}};
+  const pinned=await fixture({origem:'Manual',paymentMode:null,clienteEndereco:deliveryDestination.address,checkoutIdentity:{deliveryDestination}});
+  await api.save(request(pinned,{clienteId:'manual-new'}));
+  const edited=(await pinned.ref.get()).data();
+  assert.equal(edited.clienteId,'manual-new');
+  assert.equal(edited.clienteEndereco,deliveryDestination.address);
+  assert.deepEqual(edited.checkoutIdentity.deliveryDestination,deliveryDestination);
   const history=await api.history({auth:{uid:'staffA'},data:{storeId,orderId:f.id}});
   assert.ok(history.events[0].changes.some(c=>c.field==='clienteId'&&c.before==='legacy-customer'&&c.after==='manual-new'));
 });

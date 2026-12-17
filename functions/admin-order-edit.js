@@ -92,7 +92,9 @@ function createAdminOrderEdit({db, admin, HttpsError, authorize}) {
           await assertCustomerRelationship({db,tx,storeId:data.storeId,customerId:customer.id});
           patch.clienteId = customer.id;patch.clienteNome = customer.get('nome') || '';
           patch.telefone = customer.get('telefone') || '';
-          patch.clienteEndereco = order.clienteEndereco === 'Retirar na Loja' ? order.clienteEndereco : clientAddress(customer.data());
+          if (!order.checkoutIdentity?.deliveryDestination && order.clienteEndereco !== 'Retirar na Loja') {
+            patch.clienteEndereco = clientAddress(customer.data());
+          }
           if (!order.originalCustomerId) patch.originalCustomerId = order.clienteId || null;
         }
         if (patch.formaPagamento && patch.formaPagamento !== order.formaPagamento) {

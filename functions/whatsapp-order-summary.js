@@ -63,7 +63,13 @@ const buildOrderSummary = ({orderId, order}) => {
     if (order.freteACombinar === true || order.tipoFrete === 'a_combinar') {
       details.push('Frete: A Combinar');
     } else if (has(freight)) details.push(`Frete: ${money(freight)}`);
-    if (order.clienteEndereco === 'Retirar na Loja') details.push('Retirada na loja');
+    const destination = order.checkoutIdentity?.deliveryDestination;
+    if (destination?.point) {
+      const {lat, lng} = destination.point;
+      if (!Number.isFinite(lat) || Math.abs(lat) > 90 || !Number.isFinite(lng) || Math.abs(lng) > 180) return invalid('invalid_order_data');
+      add('Ponto confirmado', `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`);
+      add('Referência informada pelo comprador (não validada)', destination.address);
+    } else if (order.clienteEndereco === 'Retirar na Loja') details.push('Retirada na loja');
     else add('Endereço', order.clienteEndereco);
     add('Pagamento', order.formaPagamento);
     add('Status', order.status);

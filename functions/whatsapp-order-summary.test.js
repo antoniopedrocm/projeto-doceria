@@ -147,3 +147,17 @@ test('conteúdo pronto funciona com transporte mock e contrato errado é bloquea
   name = 'outro_template';
   assert.equal((await service.sendTemplate(prepared)).code, 'template_mismatch');
 });
+
+test('destino operacional confirmado distingue dois pontos da mesma via e preserva retirada e histórico', () => {
+  const order = savedOrder();
+  const preview = () => buildOrderSummary({orderId:'fixture',order}).preview;
+  assert.ok(preview().includes('Endereço: Rua Exemplo, 10'));
+  order.clienteEndereco = 'Retirar na Loja';
+  assert.ok(preview().includes('Retirada na loja'));
+  for (const lat of [-16.7,-16.8]) {
+    order.checkoutIdentity = {deliveryDestination:{address:'Rua Exemplo, S/N',point:{lat,lng:-49.3}}};
+    assert.ok(preview().includes('Ponto confirmado: https://www.google.com/maps/search/?api=1&query='+lat+',-49.3'));
+    assert.ok(preview().includes('Referência informada pelo comprador (não validada): Rua Exemplo, S/N'));
+    assert.ok(!preview().includes('Retirada na loja'));
+  }
+});

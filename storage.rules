@@ -1,13 +1,22 @@
 rules_version = '2';
 
-// Regras para o Cloud Storage
 service firebase.storage {
   match /b/{bucket}/o {
-    // Permite leitura e escrita de qualquer arquivo por qualquer usuário.
-    // ATENÇÃO: Use isso APENAS para o ambiente de desenvolvimento local (emuladores).
-    // Para produção, você DEVE restringir o acesso.
-    match /{allPaths=**} {
-      allow read, write: if true;
+    function hasImageContentType(file) {
+      return file.contentType.matches('image/(jpeg|png|gif|webp|avif|bmp|x-ms-bmp|tiff|heic|heif|x-icon|vnd.microsoft.icon)');
     }
+
+    // O CRM antigo publicava fotos nesse caminho sem registrar a loja.
+    match /products/{legacyImage} {
+      allow get: if legacyImage.matches('[0-9]+_.+') && hasImageContentType(resource);
+    }
+
+    match /products/{storeId}/{image} {
+      allow get: if hasImageContentType(resource);
+      // O backend confere perfil, permissões personalizadas e loja antes de gravar.
+      allow write: if false;
+    }
+
+    // Artefatos fiscais e demais arquivos são acessados apenas pelo backend.
   }
 }

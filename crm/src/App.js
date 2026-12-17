@@ -50,7 +50,6 @@ import {
 import {
   auth,
   db,
-  storage,
   functions,
   onSnapshot,
   getDoc,
@@ -62,7 +61,6 @@ import {
 import { httpsCallable } from "firebase/functions";
 import { onIdTokenChanged, signInWithEmailAndPassword, GoogleAuthProvider, signInWithRedirect, signInWithPopup, getRedirectResult, sendPasswordResetEmail, getIdToken } from "firebase/auth";
 import { collection, query, doc, setDoc, addDoc, updateDoc, where, limit, orderBy, Timestamp, serverTimestamp, arrayUnion, writeBatch, waitForPendingWrites, runTransaction, deleteField, getDocFromServer } from "firebase/firestore";
-import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import { audioManager, isIOSWebBrowser } from './utils/AudioManager.js';
 import {
   clearAlarmPause,
@@ -87,6 +85,7 @@ import {
   subscribeToServiceWorkerMessages,
 } from './utils/notifications.js';
 import { updateStock as updateStockService } from './services/stockService.js';
+import { createProductWriter } from './services/productWrites.mjs';
 import { EMPTY_FREIGHT_CONFIG, loadStoreFreightConfig, validateFreightCoordinates } from './services/freightConfigService.js';
 import ReceitasList from './components/fornecedores/ReceitasList';
 import ReceitasModal from './components/fornecedores/ReceitasModal';
@@ -138,6 +137,7 @@ import { getExplicitTransferStatuses } from './utils/transferStatusVisibility';
 import { fetchAuthorizedTransferDestinations } from './services/entreLojasService';
 import { Car as RideCar } from 'lucide-react';
 import {
+  confirmedDeliveryLabel,
   build99OpenUrl,
   buildRideAddresses,
   buildUberRideUrl,
@@ -870,6 +870,7 @@ const getStoreDocRef = (storeId, collectionName, docId, useLegacyPath = false) =
 };
 
 const getStoreConfigDocRef = (storeId) => doc(db, 'lojas', storeId, 'configuracoes', CONFIG_DOC_ID);
+const commitProductChange = createProductWriter({ doc, serverTimestamp, writeBatch });
 
 const sanitizeAlarmPauseMinutes = (value) => {
   const parsedValue = Number(value);
@@ -1185,10 +1186,11 @@ const getOrderAddressDetails = (order, clientes = []) => {
     return null;
   };
 
-  let enderecoTexto = '';
-  if (typeof order.clienteEndereco === 'string') {
+  const destination = order.checkoutIdentity?.deliveryDestination;
+  let enderecoTexto = confirmedDeliveryLabel(order);
+  if (!enderecoTexto && typeof order.clienteEndereco === 'string') {
     enderecoTexto = order.clienteEndereco;
-  } else if (typeof order.clienteEndereco === 'object' && order.clienteEndereco !== null) {
+  } else if (!enderecoTexto && typeof order.clienteEndereco === 'object' && order.clienteEndereco !== null) {
     enderecoTexto = order.clienteEndereco.enderecoCompleto || order.clienteEndereco.texto || '';
   }
 
@@ -1215,9 +1217,9 @@ const getOrderAddressDetails = (order, clientes = []) => {
     }) || null;
   }
 
-  let lat = null;
-  let lng = null;
-  if (enderecoSelecionado && typeof enderecoSelecionado === 'object') {
+  let lat = destination?.point?.lat ?? null;
+  let lng = destination?.point?.lng ?? null;
+  if (!destination && enderecoSelecionado && typeof enderecoSelecionado === 'object') {
     const latNumber = parseFloat(enderecoSelecionado.lat);
     const lngNumber = parseFloat(enderecoSelecionado.lng);
     lat = Number.isNaN(latNumber) ? null : latNumber;
@@ -4654,6 +4656,13 @@ function StaffApplication({ staffProfile = null, staffUid = null, canOpenCustome
             createdAt: new Date()
          };
 
+        if (section === 'produtos') {
+            const product = doc(getStoreCollectionRef(storeId, section));
+            await commitProductChange(product, getStoreCollectionRef(storeId, 'logs'),
+                'create', payload, currentAuthUser.email, `ID: ${product.id}`);
+            return product;
+        }
+
         const docRef = await runWithRetry(
             `addItem:${section}`,
             () => addDoc(getStoreCollectionRef(storeId, section), payload),
@@ -4716,6 +4725,11 @@ function StaffApplication({ staffProfile = null, staffUid = null, canOpenCustome
                     }
                 }
                 if (Object.keys(changes).length > 0) {
+                     if (section === 'produtos') {
+                         await commitProductChange(itemDoc, getStoreCollectionRef(storeId, 'logs'),
+                             'update', updatedItem, auth.currentUser?.email, `ID ${id} com alterações: ${JSON.stringify(changes)}`);
+                         return;
+                     }
                      await runWithRetry(
                         'updateItem:logs',
                         () => addDoc(getStoreCollectionRef(storeId, 'logs'), {
@@ -4747,6 +4761,14 @@ function StaffApplication({ staffProfile = null, staffUid = null, canOpenCustome
         const storeId = targetStoreId || resolveActiveStoreForWrite();
         if (section === 'clientes') {
             await callClientApi('/clientes/' + encodeURIComponent(id), { method: 'DELETE' });
+            return;
+        }
+        if (section === 'produtos') {
+            const product = getStoreDocRef(storeId, section, id);
+            if ((await getDoc(product)).exists()) {
+                await commitProductChange(product, getStoreCollectionRef(storeId, 'logs'),
+                    'delete', null, auth.currentUser?.email, `ID: ${id}`);
+            }
             return;
         }
         await runWithRetry(
@@ -9979,11 +10001,20 @@ function StaffApplication({ staffProfile = null, staffUid = null, canOpenCustome
         setIsUploading(true);
 
         try {
+            const productStoreId = resolveActiveStoreForWrite();
             let imageUrl = formData.imageUrl || "";
             if (imageFile) {
-                const imageRef = ref(storage, `products/${Date.now()}_${imageFile.name}`);
-                await uploadBytes(imageRef, imageFile);
-                imageUrl = await getDownloadURL(imageRef);
+                if (imageFile.size > 20 * 1024 * 1024) throw new Error('Escolha uma imagem com até 20 MB.');
+                const encoded = await new Promise((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onerror = () => reject(new Error('Não foi possível ler a foto selecionada.'));
+                    reader.onload = () => resolve(String(reader.result).split(',')[1]);
+                    reader.readAsDataURL(imageFile);
+                });
+                const result = await httpsCallable(functions, 'uploadProductImage')({
+                    storeId: productStoreId, contentType: imageFile.type, data: encoded,
+                });
+                imageUrl = result.data.imageUrl;
             }
 
             const productData = {
@@ -9997,9 +10028,9 @@ function StaffApplication({ staffProfile = null, staffUid = null, canOpenCustome
             };
             if (editingProduct) {
                 const { id, ...updateData } = productData;
-                await updateItem('produtos', editingProduct.id, updateData);
+                await updateItem('produtos', editingProduct.id, updateData, productStoreId);
             } else {
-                await addItem('produtos', productData);
+                await addItem('produtos', productData, productStoreId);
             }
 
             resetForm();
@@ -13719,7 +13750,8 @@ const handleSubmit = async (e) => {
             <Modal isOpen={!!viewingOrder} onClose={() => { setViewingOrder(null); setRideRequest(null); setRideFeedback(''); }} title="Detalhes do Pedido" size="lg">
                 {viewingOrder && (() => {
                     const cliente = data.clientes.find(c => c.id === viewingOrder.clienteId);
-                    const endereco = viewingOrder.clienteEndereco || cliente?.enderecos?.[0] || 'Não informado';
+                    const endereco = confirmedDeliveryLabel(viewingOrder) ||
+                        viewingOrder.clienteEndereco || cliente?.enderecos?.[0] || 'Não informado';
                     const telefone = viewingOrder.telefone || cliente?.telefone || '';
                     const cpfCliente = viewingOrder.clienteDocumento || cliente?.cpf || cliente?.documento || '';
                     const rideAddresses = getRideAddressesForOrder(viewingOrder);
@@ -17159,7 +17191,8 @@ const handleSubmit = async (e) => {
                  {/* Reutiliza a mesma lógica de exibição do modal de detalhes */}
                  {viewingOrder && (() => {
                     const cliente = data.clientes.find(c => c.id === viewingOrder.clienteId);
-                    const endereco = viewingOrder.clienteEndereco || cliente?.enderecos?.[0] || 'Não informado';
+                    const endereco = confirmedDeliveryLabel(viewingOrder) ||
+                        viewingOrder.clienteEndereco || cliente?.enderecos?.[0] || 'Não informado';
                     const telefone = viewingOrder.telefone || cliente?.telefone || '';
                     const handleSendToWhatsApp = () => { /* ... (código igual ao do Pedidos.js) ... */ };
                     const handlePrint = () => { /* ... (código igual ao do Pedidos.js) ... */ };

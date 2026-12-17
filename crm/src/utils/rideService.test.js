@@ -42,6 +42,20 @@ describe('rideService', () => {
     expect(addresses.destination.coordinates).toEqual({ latitude: -16.68, longitude: -49.25 });
   });
 
+  test('usa o endereço e o ponto tarifado do checkout nos dados operacionais e na navegação', () => {
+    const {destination} = buildRideAddresses({
+      clienteEndereco: 'Texto operacional antigo',
+      deliveryAddress: {enderecoCompleto:'Outro destino',lat:0,lng:0},
+      checkoutIdentity: {deliveryDestination: {address:'Rua confirmada, 20',point:{lat:-16.7,lng:-49.3}}}
+    });
+    expect(destination.address).toBe('Ponto confirmado: -16.7, -49.3 | Referência informada pelo comprador (não validada): Rua confirmada, 20');
+    expect(destination.coordinates).toEqual({latitude:-16.7, longitude:-49.3});
+    const url = new URL(buildUberRideUrl({clientId:'fixture', origin:{name:'Loja',address:'Rua da loja'}, destination}));
+    expect(JSON.parse(url.searchParams.get('drop[0]'))).toMatchObject({
+      addressLine2:destination.address,latitude:-16.7,longitude:-49.3
+    });
+  });
+
   test('não busca endereço no cadastro do cliente quando o pedido não tem snapshot', () => {
     const addresses = buildRideAddresses({
       clienteNome: 'Cliente',

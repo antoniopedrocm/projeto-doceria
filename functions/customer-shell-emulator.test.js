@@ -19,7 +19,9 @@ test('Customer Google/password não chama Functions administrativas, inclusive s
     // No fake Staff record is created to make a Customer enter the application.
     await db.doc('users/'+uid).delete();
     for(const name of ['listAllUsers','createUser','updateUser','deleteUser','createStore','prepareNextFinancialMonth','paymentSettingsGet']) {
-      await assert.rejects(()=>handlers[name].run({auth:{uid,token:{firebase:{sign_in_provider:provider}}},data:{storeId:'shell-store'}}),error=>['permission-denied','not-found'].includes(error.code),name+' must deny '+provider);
+      // Supply valid update fields so the request reaches the authorization check.
+      const data=name==='updateUser'?{uid:'shell-staff-target',nome:'Staff sintético',role:'atendente',storeId:'shell-store'}:{storeId:'shell-store'};
+      await assert.rejects(()=>handlers[name].run({auth:{uid,token:{firebase:{sign_in_provider:provider}}},data}),error=>['permission-denied','not-found'].includes(error.code),name+' must deny '+provider);
     }
     assert.equal((await db.doc('users/'+uid).get()).exists,false);
   }

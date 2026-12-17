@@ -10,6 +10,13 @@ before(async () => {
   await env.withSecurityRulesDisabled(async (context) => {
     const db = context.firestore();
     for (const [uid, profile] of Object.entries({owner: {role:'dono'}, manager:{role:'gerente',lojaId:'rules-a',lojaIds:['rules-a']}, accountant:{role:'contador',lojaId:'rules-a',lojaIds:['rules-a'],permissions:{'nota-fiscal':true}}})) await setDoc(doc(db,'users',uid),profile);
+    await setDoc(doc(db,'users','attendant'),{role:'atendente',lojaId:'rules-a'});
+    await setDoc(doc(db,'auditLogs','legacy'),{lojaId:'rules-a',modulo:'nota-fiscal'});
+    await setDoc(doc(db,'auditLogs','other'),{storeId:'rules-b',source:'fiscalResolveOrderPaymentMethod',action:'ORDER_PAYMENT_METHOD_RESOLVED'});
+    await setDoc(doc(db,'auditLogs','conflicting'),{storeId:'rules-a',lojaId:'rules-b',modulo:'nota-fiscal'});
+    await setDoc(doc(db,'auditLogs','payment'),{storeId:'rules-a',paymentSettingsStoreId:'rules-a'});
+    await setDoc(doc(db,'auditLogs','other-module'),{storeId:'rules-a',action:'CRM_CLIENT_PROFILE_UPDATED'});
+    await setDoc(doc(db,'auditLogs','unscoped'),{modulo:'nota-fiscal'});
     for (const store of ['rules-a','rules-b']) {
       await setDoc(doc(db,'lojas',store,'invoices','existing'),{status:'authorized',number:10,model:55});
       await setDoc(doc(db,'lojas',store,'fiscalInutilizations','existing'),{status:'inutilized',start:11,end:11});
@@ -17,6 +24,20 @@ before(async () => {
   });
 });
 after(async () => {if (env) await env.cleanup();});
+test('eventos de auditoria são gravados pelo backend e lidos individualmente por escopo fiscal', async () => {
+  for (const uid of [null,'customer','attendant','owner','manager','accountant']) {
+    const db=(uid ? env.authenticatedContext(uid) : env.unauthenticatedContext()).firestore();
+    const legacy=doc(db,'auditLogs','legacy');
+    const canRead=['owner','manager','accountant'].includes(uid);
+    await (canRead ? assertSucceeds : assertFails)(getDoc(legacy));
+    await (uid === 'owner' ? assertSucceeds : assertFails)(getDoc(doc(db,'auditLogs','other')));
+    for (const id of ['conflicting','payment','other-module','unscoped']) await assertFails(getDoc(doc(db,'auditLogs',id)));
+    await assertFails(getDocs(collection(db,'auditLogs')));
+    await assertFails(setDoc(doc(db,'auditLogs','forged'),{lojaId:'rules-a'}));
+    await assertFails(updateDoc(legacy,{modulo:'other',lojaId:'rules-b'}));
+    await assertFails(deleteDoc(legacy));
+  }
+});
 test('counters, reservations and authoritative manual audit cannot be read or written by browsers', async () => {
   for (const uid of ['owner','manager','accountant',null]) {
     const db=(uid ? env.authenticatedContext(uid) : env.unauthenticatedContext()).firestore();

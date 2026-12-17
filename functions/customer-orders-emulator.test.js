@@ -78,6 +78,35 @@ test('ausência de Auth/sessão anônima não concede histórico ou detalhe priv
     assert.equal(list.status,401);assert.equal(detail.status,401);assert.equal(list.body.error.status,'UNAUTHENTICATED');
   }
 });
+test('login, logout e novo login recuperam o mesmo Perfil, endereço e Meus Pedidos',async t=>{
+  const {initializeApp,deleteApp}=require('firebase/app');
+  const {initializeAuth,connectAuthEmulator,inMemoryPersistence,signInWithEmailAndPassword,signOut}=require('firebase/auth');
+  const app=initializeApp({apiKey:'demo-api-key',projectId:'demo-doceria-checkout'},'customer-relogin');
+  t.after(()=>deleteApp(app));
+  const clientAuth=initializeAuth(app,{persistence:inMemoryPersistence});
+  connectAuthEmulator(clientAuth,'http://127.0.0.1:9099',{disableWarnings:true});
+  const login=()=>signInWithEmailAndPassword(clientAuth,a.email,'test-password-123');
+  const first=await login();
+  const added=await send('/address/add',{address:{nickname:'Endereço de teste',enderecoCompleto:'Rua sintética, 30',lat:-16,lng:-49,isDefault:true}},await first.user.getIdToken());
+  assert.equal(added.status,200);
+  const address=added.body.result.customer.enderecos.find(row=>row.nickname==='Endereço de teste');
+  assert.ok(address);
+  await signOut(clientAuth);
+  assert.equal(clientAuth.currentUser,null);
+  assert.equal((await send('/account',{},null)).status,401);
+  const next=await login();
+  assert.equal(next.user.uid,first.user.uid);
+  const credential=await next.user.getIdToken();
+  const profile=await send('/account',{},credential);
+  assert.equal(profile.status,200);
+  assert.equal(profile.body.result.customer.id,customerA);
+  assert.ok(profile.body.result.customer.enderecos.some(row=>row.id===address.id));
+  const orders=await send('/list',{},credential);
+  assert.equal(orders.status,200);
+  assert.equal(orders.body.result.orders.length,20);
+  assert.equal(new Set(orders.body.result.orders.map(order=>order.storeId)).size,2);
+  assert.ok(orders.body.result.orders.every(order=>order.id!=='history-private-b'));
+});
 test('Firestore real inclui datas legadas/ausentes e mantém ordenação entre páginas',async()=>{
   const user=await signup(`history-legacy-${Date.now()}@example.test`);
   const profile=await send('/profile',{nome:'Legacy dates',phone:'+5562987711003'},user.idToken);

@@ -99,8 +99,16 @@ export const isDeliveryOrder = (order = {}) => {
 
 export const getOrderStoreId = (order = {}) => cleanText(order.lojaId);
 
+export const confirmedDeliveryLabel = (order) => {
+  const destination = order?.checkoutIdentity?.deliveryDestination;
+  if (!destination?.point) return '';
+  const {lat, lng} = destination.point;
+  return `Ponto confirmado: ${lat}, ${lng} | Referência informada pelo comprador (não validada): ${destination.address}`;
+};
+
 export const buildRideAddresses = (order = {}, store = {}, freightConfig = {}) => {
   const storeAddressSource = getStoreFreightAddressSource(freightConfig);
+  const destination = order.checkoutIdentity?.deliveryDestination;
   const deliveryAddressSource = getOrderDeliveryAddressSource(order);
 
   return {
@@ -118,8 +126,8 @@ export const buildRideAddresses = (order = {}, store = {}, freightConfig = {}) =
     },
     destination: {
       name: firstText(order.clienteNome, order.customerName) || 'Cliente',
-      address: formatRideAddress(deliveryAddressSource),
-      coordinates: getCoordinates(deliveryAddressSource, order)
+      address: confirmedDeliveryLabel(order) || formatRideAddress(deliveryAddressSource),
+      coordinates: destination ? getCoordinates(destination.point) : getCoordinates(deliveryAddressSource, order)
     }
   };
 };

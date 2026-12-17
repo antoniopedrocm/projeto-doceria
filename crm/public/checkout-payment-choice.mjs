@@ -20,9 +20,12 @@ export function syncPaymentChoices(select, strong, onlineEnabled, variant='authe
   if (!select) return;
   if (!select.legacyPaymentOptions) select.legacyPaymentOptions = select.innerHTML;
   if (strong && select.dataset.paymentChoices !== variant) {
-    select.replaceChildren(...Object.entries(PAYMENT_CHOICES).map(([value, choice]) => {
+    const choices = variant === 'guest-v1' ? ['AGREED_LATER'] : Object.keys(PAYMENT_CHOICES);
+    select.replaceChildren(...choices.map(value => {
       const option = select.ownerDocument.createElement('option');
-      option.value = value; option.textContent = variant==='guest-v1' && value==='ONLINE_NOW' ? 'Pagar Agora — Pix' : choice.label; return option;
+      option.value = value;
+      option.textContent = PAYMENT_CHOICES[value].label;
+      return option;
     }));
     select.value = variant==='guest-v1' ? 'AGREED_LATER' : 'ONLINE_NOW';
     select.dataset.paymentChoices = variant;

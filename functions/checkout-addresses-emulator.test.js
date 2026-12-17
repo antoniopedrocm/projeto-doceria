@@ -2,6 +2,7 @@ process.env.FIRESTORE_EMULATOR_HOST='127.0.0.1:8080';
 process.env.FIREBASE_AUTH_EMULATOR_HOST='127.0.0.1:9099';
 process.env.GCLOUD_PROJECT='demo-doceria-checkout';
 process.env.FUNCTIONS_EMULATOR='true';
+process.env.FREIGHT_DISTANCE_PROVIDER='legacy';
 process.env.GOOGLE_MAPS_SERVER_API_KEY='fixture-not-a-secret';
 const {test,before,after}=require('node:test');
 const {seedRegistry}=require('./customer-registry.test-fixture');
@@ -9,10 +10,17 @@ const assert=require('node:assert/strict');
 const http=require('node:http');
 const admin=require('firebase-admin');
 const originalFetch=global.fetch;const destinations=[];
+const {GoogleAuth}=require('google-auth-library');
+const priorGetClient=GoogleAuth.prototype.getClient, priorGetProjectId=GoogleAuth.prototype.getProjectId;
+GoogleAuth.prototype.getClient=async()=>({getAccessToken:async()=>({token:'synthetic-adc'})});
+GoogleAuth.prototype.getProjectId=async()=> 'demo-doceria-checkout';
 global.fetch=async(url,options)=>{
+  if(String(url).startsWith('https://geocode.googleapis.com/v4/geocode/')) {
+    return new Response(JSON.stringify({results:[{placeId:'fixture-address',types:['street_address']}]}));
+  }
   if(String(url).startsWith('https://maps.googleapis.com/')) {
     const address=new URL(url).searchParams.get('destinations');destinations.push(address);
-    return {ok:true,json:async()=>({status:'OK',rows:[{elements:[{status:'OK',distance:{value:address.includes('completa')?2000:4000}}]}]})};
+    return {ok:true,json:async()=>({status:'OK',rows:[{elements:[{status:'OK',distance:{value:address === '-16,-49' || address.includes('completa') ? 2000 : 4000}}]}]})};
   }
   if(String(url).includes('infinitepay')) assert.fail('No financial provider calls allowed');
   return originalFetch(url,options);
@@ -36,7 +44,7 @@ before(async()=>{
   customer=db.doc('clientes/address-fixture-customer');await customer.set({nome:'Cliente privado',telefone:phone,authOwnerUid:'different-private-owner',enderecos:source});
   await seedRegistry(db);lookup=await find();
 });
-after(async()=>{global.fetch=originalFetch;server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await admin.app().delete();});
+after(async()=>{global.fetch=originalFetch;GoogleAuth.prototype.getClient=priorGetClient;GoogleAuth.prototype.getProjectId=priorGetProjectId;server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await admin.app().delete();});
 test('lookup sem strong retorna resumos por cliente canônico, vários endereços/default sem dados privados',async()=>{
   assert.equal(lookup.client.enderecos.length,2);assert.equal(lookup.client.enderecos[0].nickname,'Casa');
   assert.equal(lookup.client.enderecos[0].isDefault,true);
@@ -48,9 +56,9 @@ test('lookup sem strong retorna resumos por cliente canônico, vários endereço
   lookup=again;
 });
 test('frete usa endereço persistido, ignora destino/coords do browser e não retorna endereço completo',async()=>{
-  const result=await request('/frete/calcular',{...selection(),clienteEndereco:'endereço atacante',clienteLat:0,clienteLng:0,distanciaKm:999});
+  const result=await request('/frete/calcular',{...selection(),clienteEndereco:'endereço atacante',clienteLat:0,clienteLng:0,deliveryPoint:{lat:0,lng:0},distanciaKm:999});
   assert.equal(result.status,200,JSON.stringify(result));assert.equal(result.data.valorFrete,4);
-  assert.equal(destinations.at(-1),source[1].enderecoCompleto);
+  assert.equal(destinations.at(-1),'-16,-49');
   assert.equal(JSON.stringify(result.data).includes('completa'),false);
 });
 test('confirmação offline resolve full address dentro da transação, não associa ownership e não expõe dados',async()=>{
@@ -125,10 +133,10 @@ test('HTTP Salvar sem SMS → nova identificação → lista mascarada → frete
   const retried=await save(input);assert.equal(retried.data.addressId,created.data.addressId);assert.equal(retried.data.created,false);
   const data=(await customer.get()).data(),saved=data.enderecos.at(-1);assert.equal(saved.createdVia,'legacy_phone');assert.equal(saved.isDefault,false);assert.equal(saved.nickname,'Casa da minha Mãe');
   const fresh=await find(),index=fresh.client.enderecos.findIndex(a=>a.nickname==='Casa da minha Mãe');assert.ok(index>=0);assert.notEqual(fresh.client.enderecos[index].id,created.data.addressId);
-  const ref=selection(fresh,index);const quote=await request('/frete/calcular',{...ref,clienteEndereco:'Destino adulterado',clienteLat:0,clienteLng:0});assert.equal(quote.status,200);assert.equal(destinations.at(-1),saved.enderecoCompleto);
+  const ref=selection(fresh,index);const quote=await request('/frete/calcular',{...ref,clienteEndereco:'Destino adulterado',clienteLat:0,clienteLng:0});assert.equal(quote.status,200);assert.equal(destinations.at(-1),saved.lat != null && saved.lng != null ? [saved.lat,saved.lng].join(',') : saved.enderecoCompleto);
   await db.doc(`lojas/${store}/produtos/weak-saved-product`).set({nome:'Fixture',preco:10,estoque:2,ativo:true});
   await db.doc(`lojas/${store}/configuracoesInternas/infinitepay`).set({enabled:true,handle:'merchant-test',redirectUrl:'https://example.com/return',webhookUrl:'https://example.com/webhook'});
-  const orderBody={...ref,cliente:{id:'forged',nome:'Fixture',telefone:phone,endereco:'Texto adulterado'},itens:[{produtoId:'weak-saved-product',quantity:1,preco:10}],pagamento:{forma:'Online'},subtotal:10,valorFrete:8,distanciaFreteKm:4};
+  const orderBody={...ref,cliente:{id:'forged',nome:'Fixture',telefone:phone,endereco:'Texto adulterado'},itens:[{produtoId:'weak-saved-product',quantity:1,preco:10}],pagamento:{forma:'Online'},subtotal:10,valorFrete:quote.data.valorFrete,distanciaFreteKm:quote.data.distanciaKm};
   // LEGACY_PHONE online was enabled by b5892db3. A request missing the existing
   // idempotency key must fail validation, without creating an online order.
   const beforeOnline=(await db.collection(`lojas/${store}/pedidos`).get()).size;

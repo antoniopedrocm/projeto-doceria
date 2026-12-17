@@ -25,16 +25,16 @@ test('App customer calls pass canonical auth, selected store and edit payload to
   expect(clientApiRequest).toHaveBeenCalledWith({auth,baseUrl:'https://dev.test/api',path:'/clientes/client-a',storeId:'store-a',method:'PUT',body:{nome:'Nome revisado'}});
 });
 const formData={nome:'Nome revisado',cpf:'529.982.247-25',cep:'74000-000',cidade:'Goiania',uf:'go',codigoIbge:'5208707'};
-test('saving an existing client targets its ID, normalizes fields and closes only after success', async () => {
-  const updateItem=jest.fn().mockResolvedValue(),setShowModal=jest.fn(),resetForm=jest.fn();
-  const submit=handler(find(ast,'Clientes'),'handleSubmit',{formData,editingClient:{id:'client-a'},updateItem,addItem:jest.fn(),setShowModal,resetForm});
+test('new client form normalizes fiscal fields and closes after the operational registration succeeds', async () => {
+  const addItem=jest.fn().mockResolvedValue(),setShowModal=jest.fn(),resetForm=jest.fn();
+  const submit=handler(find(ast,'Clientes'),'handleSubmit',{formData,addItem,setShowModal,resetForm});
   await submit({preventDefault:jest.fn()});
-  expect(updateItem).toHaveBeenCalledWith('clientes','client-a',expect.objectContaining({nome:'Nome revisado',cpf:'52998224725',cep:'74000000',uf:'GO'}));
+  expect(addItem).toHaveBeenCalledWith('clientes',expect.objectContaining({nome:'Nome revisado',cpf:'52998224725',cep:'74000000',uf:'GO',codigoIbge:'5208707'}));
   expect(setShowModal).toHaveBeenCalledWith(false);expect(resetForm).toHaveBeenCalledTimes(1);
 });
-test('a rejected save keeps editing fields and dialog intact without an unhandled rejection', async () => {
+test('a rejected registration keeps the form open and its values intact', async () => {
   const setShowModal=jest.fn(),resetForm=jest.fn();
-  const submit=handler(find(ast,'Clientes'),'handleSubmit',{formData,editingClient:{id:'client-a'},updateItem:jest.fn().mockRejectedValue(new Error('Sem permissão')),addItem:jest.fn(),setShowModal,resetForm});
+  const submit=handler(find(ast,'Clientes'),'handleSubmit',{formData,addItem:jest.fn().mockRejectedValue(new Error('Sem permissão')),setShowModal,resetForm});
   await expect(submit({preventDefault:jest.fn()})).resolves.toBeUndefined();
   expect(setShowModal).not.toHaveBeenCalled();expect(resetForm).not.toHaveBeenCalled();
 });

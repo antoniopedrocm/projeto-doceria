@@ -505,6 +505,7 @@
 
 					<div id="new-address-step2" class="hidden space-y-4">
 						<div id="address-map-container" class="relative"></div>
+                        <p id="manual-destination-notice" class="hidden text-sm font-medium text-amber-800" role="status"></p>
                         <div id="manual-address-map-warning" class="hidden rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-amber-800" role="alert" aria-live="assertive">
                             <div class="flex items-start gap-3">
                                 <i class="fa-solid fa-triangle-exclamation mt-0.5 text-amber-600"></i>
@@ -643,9 +644,17 @@
                     </div>
                 </div>
 
-                <!-- Endereço de Entrega com Mapa -->
                 <div>
+                    <label for="guest-fulfillment" class="block text-sm font-semibold text-gray-800 mb-2">Como deseja receber?</label>
+                    <select id="guest-fulfillment" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-pink-500 bg-white">
+                        <option value="delivery">Entrega</option>
+                        <option value="pickup">Retirada na loja</option>
+                    </select>
+                </div>
+                <!-- Endereço de Entrega com Mapa -->
+                <div id="guest-delivery-fields" class="hidden">
                     <h3 class="text-lg font-semibold text-gray-800 mb-3">Endereço de Entrega</h3>
+                    <p id="guest-destination-notice" class="hidden mb-3 text-sm font-medium text-amber-800" role="status"></p>
                     <div id="guest-address-flow">
                         <div id="guest-address-step1" class="space-y-3">
                             <p class="text-sm text-gray-600">Busque seu endereço ou use sua localização atual para começar.</p>
@@ -712,6 +721,7 @@
                                     Localização frequente
                                 </label>
                             </div>
+                            <button id="guest-address-final-quote-btn" type="button" class="bg-green-600 text-white py-2 px-4 rounded-lg font-bold">Confirmar destino e calcular frete final</button>
                             <button id="guest-address-step3-back-btn" type="button" class="bg-gray-500 text-white py-2 px-4 rounded-lg font-bold hover:bg-gray-600 transition-colors">Voltar ao mapa</button>
                         </div>
                     </div>
@@ -726,15 +736,13 @@
                         <div class="flex justify-between text-sm"><span>Subtotal Produtos:</span><span id="guest-subtotal" class="font-medium text-gray-800">R$ 0,00</span></div>
                         <div id="guest-discount-row" class="flex justify-between text-sm text-green-600 hidden"><span>Desconto:</span><span id="guest-discount" class="font-medium">- R$ 0,00</span></div>
                         <div id="guest-shipping-row" class="flex justify-between text-sm"><span>Frete:</span><span id="guest-shipping" class="font-medium text-gray-800">Aguardando endereço...</span></div>
-                        <div class="flex justify-between text-lg font-bold border-t pt-2 mt-2"><span>Total a pagar:</span><span id="guest-total" class="text-pink-600">R$ 0,00</span></div>
+                        <div class="flex justify-between text-lg font-bold border-t pt-2 mt-2"><span id="guest-total-label">Subtotal provisório:</span><span id="guest-total" class="text-pink-600">R$ 0,00</span></div>
                     </div>
                     <label for="guest-payment-method" class="block text-sm font-semibold text-gray-800 mb-2">Forma de Pagamento</label>
                     <select id="guest-payment-method" aria-describedby="guest-payment-choice-help" class="w-full px-4 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500 bg-white">
-                        <option value="ONLINE_NOW" disabled>Pagar Agora — Pix</option>
                         <option value="AGREED_LATER" selected>Combinar Pagamento</option>
                     </select>
                     <p id="guest-payment-choice-help" class="text-sm text-gray-600 mt-2" aria-live="polite"></p>
-                    <p class="text-sm text-amber-800 mt-2" role="status">Pagamento Pix online indisponível para visitantes no momento. Você pode continuar com Combinar Pagamento.</p>
                     <div id="guest-pending-payment" class="hidden mt-3 p-3 border border-amber-200 bg-amber-50 rounded-lg text-sm text-gray-800" role="status" aria-live="polite">
                         <p id="guest-pending-payment-message"></p>
                         <a id="guest-pending-payment-link" class="hidden inline-block mt-3 font-semibold text-pink-700 underline focus:outline-none focus:ring-2 focus:ring-pink-500 rounded" href="/payment-return.html">Consultar pagamento existente</a>
@@ -795,6 +803,12 @@
 	<script>
     // --- LÓGICA DO GOOGLE MAPS (CLIENTE CADASTRADO) ---
 	let map, geocoder, placeAutocomplete, mapIdleListener;
+    const deliveryPolicyReady=import('./checkout-delivery-destination.mjs');
+    let manualRequestedPoint=null, manualLookupGeneration=0, manualPositionEpoch=0;
+    function showManualDestinationNotice(message='') {
+        const notice=document.getElementById('manual-destination-notice');
+        notice.textContent=message;notice.classList.toggle('hidden',!message);
+    }
     window.currentLatLng = null;
     window.pendingAddressLatLng = null;
     window.manualAddressLocationConfirmed = false;
@@ -930,6 +944,9 @@
       window.currentLatLng = null;
       window.pendingAddressLatLng = null;
       window.manualAddressLocationConfirmed = false;
+      ++manualLookupGeneration;++manualPositionEpoch;manualRequestedPoint=null;
+      if(mapIdleListener) mapIdleListener.remove();
+      showManualDestinationNotice();
       map = null;
       mapIdleListener = null;
       const addressMapContainer = document.getElementById('address-map-container');
@@ -988,65 +1005,29 @@
     window.showAddressStep = showAddressStep;
     window.resetAddressFlowState = resetAddressFlowState;
 
-    function fillManualAddressFields(place) {
-        const rawComponents = place?.addressComponents || place?.address_components || [];
-        const normalizeComponent = (component) => {
-            if (!component) return null;
-            const name = component.long_name || component.longName || component.name || component.short_name || component.shortName;
-            return {
-                value: name || '',
-                types: component.types || [],
-            };
-        };
-
-        const components = rawComponents.map(normalizeComponent).filter(Boolean);
-        const get = (type) => components.find((c) => c.types.includes(type))?.value?.trim() || '';
-
-        const formattedAddress = place?.formattedAddress || place?.formatted_address || '';
-        const streetFromPlace = get('route') || formattedAddress.split(',')[0]?.trim();
-        const neighborhoodFromPlace = get('sublocality_level_1') || get('neighborhood') || get('political');
-        const cityFromPlace = get('administrative_area_level_2');
-        const zipFromPlace = get('postal_code');
-
-        const streetInput = document.getElementById('manual-address-street');
-        const neighborhoodInput = document.getElementById('manual-address-neighborhood');
-        const cityInput = document.getElementById('manual-address-city');
-        const zipInput = document.getElementById('manual-address-zip');
-
-        if (streetFromPlace && streetInput) streetInput.value = streetFromPlace;
-        if (neighborhoodFromPlace && neighborhoodInput) neighborhoodInput.value = neighborhoodFromPlace;
-        if (cityInput) {
-            cityInput.value = cityFromPlace || cityInput.value || 'Goiânia';
-        }
-        if (zipFromPlace && zipInput) zipInput.value = zipFromPlace;
-
-        validateAddressForm();
+    async function fillManualAddressFields(place) {
+        const policy=await deliveryPolicyReady;
+        applyManualAddressFormData(policy.useMapAddress(snapshotManualAddressFormData(), policy.addressFromMap(place),'selection'));
+        showManualDestinationNotice();validateAddressForm();
     }
 
-    function reverseGeocode(latlng) {
-        const normalizedLatLng = {
-            lat: Number(latlng?.lat ?? latlng?.lat()),
-            lng: Number(latlng?.lng ?? latlng?.lng())
-        };
-
-        if (!isValidLatLng(normalizedLatLng)) {
-            showToast('Erro ao obter coordenadas do endereço. Tente novamente.', true);
-            return;
-        }
-
-        geocoder = geocoder || new google.maps.Geocoder();
-        geocoder.geocode({ location: normalizedLatLng }, (results, status) => {
-            if (status === 'OK' && results[0]) {
-                fillManualAddressFields(results[0]);
-                window.currentLatLng = normalizedLatLng;
-                window.pendingAddressLatLng = normalizedLatLng;
-                window.manualAddressLocationConfirmed = false;
-                syncAddressFlowState();
-                return;
-            }
-
-            console.warn('Não foi possível obter dados do endereço no mapa:', status);
-            showToast('Não foi possível identificar o endereço neste ponto do mapa.', true);
+    async function reverseGeocode(latlng) {
+        const policy=await deliveryPolicyReady;
+        if (!isValidLatLng(latlng) || window.addressStep!==2 || policy.sameDeliveryPoint(manualRequestedPoint,latlng)) return;
+        manualRequestedPoint=latlng;
+        const lookup=++manualLookupGeneration;
+        const epoch=manualPositionEpoch;
+        const startDraft=snapshotManualAddressFormData();
+        geocoder=geocoder || new google.maps.Geocoder();
+        geocoder.geocode({location:latlng},(results,status)=>{
+            if(lookup!==manualLookupGeneration || epoch!==manualPositionEpoch || !policy.sameDeliveryPoint(window.currentLatLng,latlng) || window.addressStep!==2) return;
+            const candidate=status==='OK'&&results[0]?policy.addressFromMap(results[0]):null;
+            const draft=snapshotManualAddressFormData();
+            const revised=candidate&&JSON.stringify(startDraft)===JSON.stringify(draft)
+                ?policy.useMapAddress(draft,candidate,'reverse'):draft;
+            if (revised!==draft) applyManualAddressFormData(revised);
+            showManualDestinationNotice(policy.destinationNotice(draft,candidate,{suggested:revised!==draft,unknown:!candidate}));
+            validateAddressForm();
         });
     }
 
@@ -1064,14 +1045,16 @@
 
                 placeAutocomplete.addEventListener('gmp-select', async ({ placePrediction }) => {
                     try {
+                        const intent=++manualPositionEpoch;
                         const place = placePrediction.toPlace();
                         await place.fetchFields({ fields: ['location', 'formattedAddress', 'addressComponents'] });
-                        if (place.location) {
+                        if (place.location && intent===manualPositionEpoch && addressFlowState.currentStep===1) {
                             const coords = { lat: place.location.lat(), lng: place.location.lng() };
                             window.pendingAddressLatLng = coords;
                             window.currentLatLng = coords;
                             window.manualAddressLocationConfirmed = false;
-                            fillManualAddressFields(place);
+                            ++manualLookupGeneration;manualRequestedPoint=null;
+                            await fillManualAddressFields(place);
                             addressFlowState.autocompleteSelection = place.formattedAddress || '';
                             syncAddressFlowState({ currentStep: 2 });
                             showAddressStep(2);
@@ -1136,6 +1119,19 @@
                 if (mapIdleListener) {
                     google.maps.event.removeListener(mapIdleListener);
                 }
+                map.addListener('center_changed', () => {
+                    if(window.addressStep!==2 || !map) return;
+                    const center=map.getCenter();
+                    if(!center) return;
+                    const point={lat:center.lat(),lng:center.lng()};
+                    const previous=window.currentLatLng;
+                    if(previous&&Math.abs(previous.lat-point.lat)<0.000001&&Math.abs(previous.lng-point.lng)<0.000001) return;
+                    window.currentLatLng=point;window.pendingAddressLatLng=point;
+                    window.manualAddressLocationConfirmed=false;
+                    ++manualLookupGeneration;
+                    showManualDestinationNotice();
+                    validateAddressForm();
+                });
                 mapIdleListener = map.addListener('idle', () => {
                     const center = map.getCenter();
                     if (!center) return;
@@ -1163,6 +1159,8 @@
         }
         navigator.geolocation.getCurrentPosition(
             async (pos) => {
+                if(addressFlowState.currentStep!==1) return;
+                ++manualLookupGeneration;++manualPositionEpoch;manualRequestedPoint=null;
                 const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
                 window.pendingAddressLatLng = coords;
                 window.currentLatLng = coords;
@@ -1233,7 +1231,7 @@
         import {inspectGuestPaymentAttempt,completeCheckoutAttempt} from './guest-payment-attempt.mjs';
         import {fetchPublicStore} from './store-public-config.mjs';
         import {STORE_AVAILABILITY, getStoreAvailabilityMessage} from './store-availability.mjs';
-        import {fulfillmentBanner} from './fulfillment-availability.mjs';
+        import {fulfillmentBanner, guestFulfillmentOptions, syncGuestFulfillmentOptions} from './fulfillment-availability.mjs';
         let publicStore = await window.publicStoreReady;
         if (publicStore) {
         function resetWhatsAppConsent() {
@@ -1358,6 +1356,7 @@
               guestAddressNumberInput = document.getElementById('guest-address-number'),
               guestAddressComplementInput = document.getElementById('guest-address-complement'),
               guestPaymentMethodSelect = document.getElementById('guest-payment-method'),
+              guestFulfillmentSelect = document.getElementById('guest-fulfillment'),
 
               phoneLoginModal = document.getElementById('phone-login-modal'),
               closePhoneLoginModal = document.getElementById('close-phone-login-modal'),
@@ -1465,15 +1464,15 @@
             throw new Error(message);
         }
 
-        async function revalidateCheckoutBeforeFinalSubmit(clientInfo) {
+        async function revalidateCheckoutBeforeFinalSubmit(clientInfo, deliveryPoint) {
+            const freightGeneration = window.guestFreightGeneration;
             ensureCheckoutNotBlocked(clientInfo);
 
             if (clientInfo?.clienteEndereco !== 'Retirar na Loja') {
-                const freightGeneration = window.guestFreightGeneration;
                 const response = await fetch(`${API_BASE_URL}/frete/calcular?lojaId=${encodeURIComponent(STORE_ID)}`, {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({...savedAddressFields(clientInfo),checkoutIdentityToken:checkoutIdentity.get().token,clienteEndereco: clientInfo.clienteEndereco})
+                    body: JSON.stringify({...savedAddressFields(clientInfo),checkoutIdentityToken:checkoutIdentity.get().token,clienteEndereco: clientInfo.clienteEndereco,deliveryPoint})
                 });
                 const currentQuote = await response.json().catch(() => ({}));
                 if (freightGeneration !== window.guestFreightGeneration) {
@@ -1497,6 +1496,7 @@
             await revalidateCartProductsBeforeSubmit();
 
             if (appliedCupom) {
+                const couponBeingChecked = appliedCupom;
                 const subtotal = cart.reduce((sum, item) => sum + (item.preco * item.quantity), 0);
                 try {
                     const response = await fetch(`${API_BASE_URL}/cupons/verificar?lojaId=${encodeURIComponent(STORE_ID)}`, {
@@ -1512,12 +1512,26 @@
                     if (!response.ok || !responseData?.valido || !responseData?.cupom) {
                         throw new Error(responseData?.mensagem || 'Cupom inválido ou indisponível no momento.');
                     }
+                    if (appliedCupom !== couponBeingChecked) {
+                        throw new Error('O cupom mudou durante a validação. Confira o desconto.');
+                    }
+                    const rawDiscount = responseData.cupom.valorDesconto ?? responseData.valorDesconto;
+                    if ((typeof rawDiscount !== 'number' &&
+                            (typeof rawDiscount !== 'string' || !rawDiscount.trim())) ||
+                            !Number.isFinite(Number(rawDiscount))) {
+                        throw new Error('Não foi possível verificar o valor atualizado do desconto.');
+                    }
+                    appliedCupom = {...couponBeingChecked,
+                        valorDesconto: Math.min(subtotal, Math.max(0, Number(rawDiscount)))};
                     clearCheckoutBlockingIssue('cupom');
                 } catch (error) {
                     const message = mapCriticalCheckoutError(error, 'Não foi possível revalidar o cupom agora.');
                     setCheckoutBlockingIssue('cupom', message);
                     throw new Error(message);
                 }
+            }
+            if (freightGeneration !== window.guestFreightGeneration) {
+                throw new Error('O endereço mudou durante a validação. Confira o endereço antes de confirmar.');
             }
         }
 
@@ -1538,7 +1552,15 @@
             window.freightQuoteState = 'READY';
         };
         window.invalidateCheckoutFreight = invalidateCheckoutFreight;
-        window.applyCheckoutFreight = applyCheckoutFreight;
+    window.applyCheckoutFreight = applyCheckoutFreight;
+        window.requestVerifiedGuestFreight = async ({address, point},stillCurrent) => {
+            await checkoutIdentity.ready();
+            if(!stillCurrent()) throw new Error('Confirme novamente o destino.');
+            const identity=checkoutIdentity.get();
+            const quote=await window.calcularFreteParaEndereco(point,address,identity.token);
+            if(!stillCurrent() || identity.token!==checkoutIdentity.get().token) throw new Error('Confirme novamente o destino.');
+            return quote;
+        };
 
         function persistCheckoutState() {
             // Session/profile callbacks may run before the saved cart is restored.
@@ -1613,8 +1635,11 @@
                 window.guestAddressFlowState = (savedState?.guestAddressFlowState && typeof savedState.guestAddressFlowState === 'object')
                     ? { ...createInitialGuestAddressFlowState(), ...savedState.guestAddressFlowState }
                     : createInitialGuestAddressFlowState();
-                window.guestManualAddressLocationConfirmed = !!savedState?.guestManualAddressLocationConfirmed || !!window.guestAddressFlowState?.locationConfirmed;
+                window.guestManualAddressLocationConfirmed = false;
                 window.guestAddressStep = Number.isInteger(window.guestAddressFlowState?.currentStep) ? window.guestAddressFlowState.currentStep : 1;
+                if(window.guestAddressFlowState.verifiedDestinationVersion===1 && window.guestAddressStep===3) {
+                    window.resumingVerifiedGuestDestination={formData:{...window.guestAddressFlowState.formData},point:{...window.guestCurrentLatLng}};
+                }
                 // Keep the draft, but never restore a previous price as a current quote.
                 // Both normal and hard reload preserve sessionStorage.
                 invalidateCheckoutFreight();
@@ -1662,7 +1687,9 @@
                 const status = product.status || 'Ativo';
                 const isExplicitlyInactive = product.ativo === false || status === 'Inativo';
 
-                return !isExplicitlyInactive && status === 'Ativo';
+                return !isExplicitlyInactive && status === 'Ativo'
+                    && typeof product.id === 'string' && /^[a-zA-Z0-9_-]{1,150}$/.test(product.id)
+                    && Number.isFinite(product.preco) && product.preco >= 0;
             });
         }
 
@@ -1782,7 +1809,7 @@
             return new Promise((resolve, reject) => {
                 let initialResolved = false;
                 productListenerUnsubscribe = onSnapshot(collection(db, ...storePath("produtos")), (snapshot) => {
-                    const products = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                    const products = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id }));
                     applyLatestProducts(products, { notifyCartChanges: initialResolved });
 
                     if (!initialResolved) {
@@ -1814,7 +1841,7 @@
                 console.log("🔄 Revalidando produtos do Firebase...");
                 const { db, collection, getDocs } = await import('./firebaseClientConfig.js?v=20261015-persistence');
                 const productsSnapshot = await getDocs(collection(db, ...storePath("produtos")));
-                const products = productsSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                const products = productsSnapshot.docs.map(doc => ({ ...doc.data(), id: doc.id }));
                 return applyLatestProducts(products, { notifyCartChanges: false });
             } catch (error) {
                 console.error("❌ Erro ao revalidar produtos:", error);
@@ -1854,11 +1881,12 @@
             }
 
             const productsBySubcategory = deliveryProducts.reduce((acc, product) => {
-                const sub = product.subcategoria || 'Outros';
+                const sub = typeof product.subcategoria === 'string' && product.subcategoria.trim()
+                    ? product.subcategoria : 'Outros';
                 if (!acc[sub]) acc[sub] = [];
                 acc[sub].push(product);
                 return acc;
-            }, {});
+            }, Object.create(null));
 
             const availableSubcategories = subcategoryOrder.filter(sub => productsBySubcategory[sub]?.length > 0);
             const otherSubcategories = Object.keys(productsBySubcategory)
@@ -1884,15 +1912,16 @@
                 section.id = slug;
                 section.className = 'mb-12';
 
-                section.innerHTML = `
-                    <h2 class="text-2xl font-bold text-gray-800 mb-6 border-b border-gray-200 pb-2">${sub}</h2>
-                `;
+                const heading = document.createElement('h2');
+                heading.className = 'text-2xl font-bold text-gray-800 mb-6 border-b border-gray-200 pb-2';
+                heading.textContent = sub;
+                section.appendChild(heading);
 
                 const grid = document.createElement('div');
                 grid.className = 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 md:gap-6';
 
                 productsBySubcategory[sub].forEach(product => {
-                    grid.innerHTML += createProductCard(product);
+                    grid.appendChild(createProductCard(product));
                 });
 
                 section.appendChild(grid);
@@ -1902,31 +1931,53 @@
             setupScrollSpy();
         }
 
+        function productImageUrl(value, fallback) {
+            if (typeof value !== 'string' || !value.trim()) return fallback;
+            try {
+                const url = new URL(value, document.baseURI);
+                if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password) {
+                    return url.href;
+                }
+            } catch {
+                // Use the placeholder for invalid URLs.
+            }
+            return fallback;
+        }
+
         function createProductCard(product) {
             const isOutOfStock = product.estoque !== null && product.estoque <= 0;
-            const imageUrl = product.imageUrl || 'https://placehold.co/600x400/FFC0CB/FFFFFF?text=Doce+Ana+Guimarães';
-
-            return `
-                <div class="bg-white rounded-lg shadow-lg overflow-hidden flex flex-col h-full transform hover:scale-105 transition-transform duration-300 ${isOutOfStock ? 'opacity-50 grayscale' : ''}">
-                    <img src="${imageUrl}" alt="${product.nome}"
-                         class="w-full h-48 object-cover"
-                         onerror="this.src='https://placehold.co/600x400/FFC0CB/FFFFFF?text=Doce+Ana+Guimarães'">
-                    <div class="p-4 flex flex-col flex-grow justify-between">
-                        <div>
-                            <h3 class="text-lg font-bold text-gray-800 leading-tight mb-2">${product.nome}</h3>
-                            <p class="text-gray-600 text-sm mb-3">${product.descricao || 'Delicioso produto da Ana Guimarães Doceria'}</p>
-                        </div>
-                        <div class="flex justify-between items-center mt-auto">
-                            <span class="text-lg font-bold text-pink-600">R$ ${product.preco?.toFixed(2) || '0,00'}</span>
-                            <button class="bg-pink-600 text-white font-bold py-2 px-4 rounded-md hover:bg-pink-700 transition-colors ${isOutOfStock ? 'cursor-not-allowed bg-gray-300' : ''}"
-                                    onclick="addToCart('${product.id}')"
-                                    ${isOutOfStock ? 'disabled' : ''}>
-                                ${isOutOfStock ? 'Esgotado' : 'Adicionar'}
-                            </button>
-                        </div>
+            const fallback = 'https://placehold.co/600x400/FFC0CB/FFFFFF?text=Doce+Ana+Guimarães';
+            const card = document.createElement('div');
+            card.className = 'bg-white rounded-lg shadow-lg overflow-hidden flex flex-col h-full transform hover:scale-105 transition-transform duration-300';
+            if (isOutOfStock) card.classList.add('opacity-50', 'grayscale');
+            card.innerHTML = `
+                <img class="w-full h-48 object-cover">
+                <div class="p-4 flex flex-col flex-grow justify-between">
+                    <div>
+                        <h3 class="text-lg font-bold text-gray-800 leading-tight mb-2"></h3>
+                        <p class="text-gray-600 text-sm mb-3"></p>
+                    </div>
+                    <div class="flex justify-between items-center mt-auto">
+                        <span class="text-lg font-bold text-pink-600"></span>
+                        <button type="button" class="bg-pink-600 text-white font-bold py-2 px-4 rounded-md hover:bg-pink-700 transition-colors"></button>
                     </div>
                 </div>
             `;
+            const image = card.querySelector('img');
+            image.alt = typeof product.nome === 'string' ? product.nome : '';
+            image.addEventListener('error', () => { image.src = fallback; }, { once: true });
+            image.src = productImageUrl(product.imageUrl, fallback);
+            card.querySelector('h3').textContent = image.alt;
+            card.querySelector('p').textContent = typeof product.descricao === 'string' && product.descricao
+                ? product.descricao : 'Delicioso produto da Ana Guimarães Doceria';
+            card.querySelector('span').textContent = 'R$ ' + product.preco.toFixed(2);
+
+            const button = card.querySelector('button');
+            button.textContent = isOutOfStock ? 'Esgotado' : 'Adicionar';
+            button.disabled = isOutOfStock;
+            if (isOutOfStock) button.classList.add('cursor-not-allowed', 'bg-gray-300');
+            button.addEventListener('click', () => window.addToCart(product.id));
+            return card;
         }
 
         // Funções do Carrinho
@@ -1998,17 +2049,23 @@
                         </div>
                         <div class="flex items-center gap-3">
                             <button class="w-8 h-8 rounded-full bg-gray-200 hover:bg-gray-300 flex items-center justify-center"
-                                    onclick="updateQuantity('${item.id}', -1)">-</button>
+                                    data-cart-action="minus">-</button>
                             <span class="font-semibold min-w-8 text-center">${item.quantity}</span>
                             <button class="w-8 h-8 rounded-full bg-gray-200 hover:bg-gray-300 flex items-center justify-center"
-                                    onclick="updateQuantity('${item.id}', 1)">+</button>
-                            <button onclick="removeFromCart('${item.id}')" class="text-red-500 hover:text-red-700 ml-2">
+                                    data-cart-action="plus">+</button>
+                            <button data-cart-action="remove" class="text-red-500 hover:text-red-700 ml-2">
                                 <i class="fa-solid fa-trash-alt"></i>
                             </button>
                         </div>
                     </div>
                 `).join('');
 
+            cart.forEach(({ id }, index) => {
+                const row = cartItemsContainer.children[index];
+                row.querySelector('[data-cart-action="minus"]').addEventListener('click', () => window.updateQuantity(id, -1));
+                row.querySelector('[data-cart-action="plus"]').addEventListener('click', () => window.updateQuantity(id, 1));
+                row.querySelector('[data-cart-action="remove"]').addEventListener('click', () => window.removeFromCart(id));
+            });
             updateCartInfo();
         }
 
@@ -2096,17 +2153,29 @@
         }
         window.showToast = showToast;
 
+        function updateGuestFulfillment(initialize = false) {
+            const changed = syncGuestFulfillmentOptions(guestFulfillmentSelect, publicStore);
+            const delivery = guestFulfillmentSelect.value === 'delivery';
+            document.getElementById('guest-delivery-fields').classList.toggle('hidden', !delivery);
+            if ((changed || initialize) && !guestCheckoutModal.classList.contains('hidden')) {
+                window.invalidateGuestDestination?.();
+                if (delivery) void window.initGuestAddressFlow?.();
+                updateGuestSummary();
+            }
+        }
+
         function updateStoreAvailabilityUI() {
-            const noFulfillment = !publicStore.pickup.enabled && !publicStore.delivery.available;
+            const noFulfillment = guestFulfillmentOptions(publicStore).length === 0;
             const isUnavailable = !storeIsOpenNow || noFulfillment;
             if (checkoutButton) checkoutButton.disabled = isUnavailable;
             if (checkoutButton) checkoutButton.classList.toggle('opacity-60', isUnavailable);
             if (checkoutButton) checkoutButton.classList.toggle('cursor-not-allowed', isUnavailable);
             if (checkoutButton) checkoutButton.title = !storeIsOpenNow ? getStoreAvailabilityMessage(storeAvailability) : '';
             if (continueGuestButton) {
-                continueGuestButton.disabled = !publicStore.delivery.available;
-                continueGuestButton.title = publicStore.delivery.available ? '' : 'Entrega indisponível nesta loja. Use a identificação para retirada, quando disponível.';
+                continueGuestButton.disabled = isUnavailable;
+                continueGuestButton.title = noFulfillment ? 'Entrega e retirada indisponíveis no momento.' : checkoutButton?.title || '';
             }
+            updateGuestFulfillment();
 
             if (storeStatusBanner) {
                 const message = fulfillmentBanner(publicStore);
@@ -2158,21 +2227,20 @@
             });
 
             continueGuestButton.addEventListener('click', async () => {
-                if (!publicStore.delivery.available) {showToast('Entrega indisponível nesta loja.',true);return;}
+                if (!storeIsOpenNow || !guestFulfillmentOptions(publicStore).length) return;
                 if(!await selectWeakCheckout(CHECKOUT_MODES.GUEST)) return;
                 resetPaymentChoice(guestPaymentMethodSelect);
                 if(appliedCupom) removeCupom();
                 identificationModal.classList.add('hidden');
                 guestCheckoutModal.classList.remove('hidden');
                 void previewGuestPayment();
-                window.initGuestAddressFlow?.();
-                window.showGuestAddressStep?.(window.guestAddressFlowState?.currentStep || 1);
-                updateGuestSummary();
+                updateGuestFulfillment(true);
             });
+            guestFulfillmentSelect.addEventListener('change', () => updateGuestFulfillment(true));
 
             closeGuestCheckoutModal.addEventListener('click', () => {
                 guestCheckoutModal.classList.add('hidden');
-                invalidateCheckoutFreight();
+                window.invalidateGuestDestination?.();
                 updateAllSummaries();
                 persistCheckoutState();
             });
@@ -2232,27 +2300,22 @@
             guestPhoneInput.addEventListener('input', () => setGuestPhoneError());
             guestPaymentMethodSelect.addEventListener('change',()=>{void previewGuestPayment();});
             confirmOrderButton.addEventListener('click', handlePlatformOrder);
-            document.getElementById('guest-address-step2-confirm-btn')?.addEventListener('click', async () => {
-                const normalizedLatLng = window.normalizeGuestLatLng?.(window.guestCurrentLatLng);
-                if (!normalizedLatLng) {
-                    showToast('Confirme uma localização válida no mapa antes de continuar.', true);
-                    window.showGuestMapWarning?.('Confirme o local para calcular o frete.');
+            document.getElementById('guest-address-step2-confirm-btn')?.addEventListener('click', () => {
+                const point=window.normalizeGuestLatLng(window.guestCurrentLatLng);
+                if (!point) {
+                    window.showGuestMapWarning?.('Confirme um ponto válido no mapa.');
                     return;
                 }
-                window.guestManualAddressLocationConfirmed = true;
-                window.clearGuestMapWarning?.();
-                window.guestAddressFlowState = window.guestAddressFlowState || {};
-                window.guestAddressFlowState.locationConfirmed = true;
-                window.syncGuestAddressFlowState?.({ locationConfirmed: true, currentStep: 2 });
-                try {
-                    await window.updateGuestShippingAndSummary(normalizedLatLng);
-                } finally {
-                    window.showGuestAddressStep?.(3);
-                    window.syncGuestAddressFlowState?.({ locationConfirmed: true, currentStep: 3 });
-                    window.persistCheckoutState?.();
-                }
+                window.resumingVerifiedGuestDestination=null;
+                window.showGuestAddressStep?.(3);
+                void window.updateGuestShippingAndSummary?.();
             });
-            document.getElementById('guest-address-step2-back-btn')?.addEventListener('click', () => window.showGuestAddressStep?.(1));
+            document.getElementById('guest-address-final-quote-btn')?.addEventListener('click', () => {
+                void window.updateGuestShippingAndSummary?.();
+            });
+            document.getElementById('guest-address-step2-back-btn')?.addEventListener('click', () => {
+                window.invalidateGuestDestination?.();window.showGuestAddressStep?.(1);
+            });
             document.getElementById('guest-address-step3-back-btn')?.addEventListener('click', () => {
                 window.showGuestAddressStep?.(2);
                 void window.initGuestAddressMap?.(window.guestCurrentLatLng);
@@ -2669,9 +2732,14 @@
 			selectedAddressText.textContent = addressText;
 			addressManagementModal.classList.add('hidden');
 
-			if (window.freteACombinar || (addressData?.lat != null && addressData?.lng != null)) {
+			if (addressData?.lat != null && addressData?.lng != null) {
 				try {
-					const resultado = await window.calcularFreteParaEndereco({ lat: Number(addressData?.lat), lng: Number(addressData?.lng) });
+					await checkoutIdentity.ready();
+                    const token=checkoutIdentity.get().token;
+                    if (quoteGeneration !== window.guestFreightGeneration) return;
+                    const resultPoint=window.normalizeGuestLatLng({lat:Number(addressData?.lat),lng:Number(addressData?.lng)});
+                    const resultado = await window.calcularFreteParaEndereco(resultPoint,addressText,token);
+                    if(token!==checkoutIdentity.get().token) return;
                     if (quoteGeneration !== window.guestFreightGeneration) return;
 					applyCheckoutFreight(resultado);
                     showToast(`Frete: ${freightDisplayValue()}`);
@@ -3062,6 +3130,21 @@
         function checkoutTotal(subtotal, discount, pickup = false) {
             return Math.round((subtotal - discount + chargedFreight(pickup) + Number.EPSILON) * 100) / 100;
         }
+
+        function checkoutQuoteSnapshot(pickup, isPlatform, subtotal, discount) {
+            const quoted = pickup || (window.freightQuoteState === 'READY' &&
+                (isPlatform || window.guestManualAddressLocationConfirmed));
+            const freight = quoted ? chargedFreight(pickup) : 0;
+            return {
+                freightMode: pickup ? 'PICKUP' : !quoted ? 'UNQUOTED' :
+                    window.freteACombinar ? 'AGREED_LATER' : 'PRICED',
+                freightCents: Math.round(freight * 100),
+                subtotalCents: Math.round(subtotal * 100),
+                discountCents: Math.round(discount * 100),
+                totalCents: Math.round(checkoutTotal(subtotal, discount, pickup || !quoted) * 100),
+            };
+        }
+
         function freightDisplayValue() {
             return window.freteACombinar ? 'A Combinar' : 'R$ ' + Number(window.valorFrete || 0).toFixed(2).replace('.', ',');
         }
@@ -3109,21 +3192,25 @@
 		function updateGuestSummary() {
 			const subtotal = cart.reduce((sum, item) => sum + (item.preco * item.quantity), 0);
 			let discount = appliedCupom?.valorDesconto || 0;
-            const quoted = window.freightQuoteState === 'READY' && window.guestManualAddressLocationConfirmed;
-			let total = quoted ? checkoutTotal(subtotal, discount) : subtotal - discount;
+            const pickup = guestFulfillmentSelect.value === 'pickup';
+            const quoted = window.freightQuoteState === 'READY' && window.guestDeliveryIsVerified?.();
+			let total = pickup || quoted ? checkoutTotal(subtotal, discount, pickup) : subtotal - discount;
 
+			document.getElementById('guest-total-label').textContent=pickup||quoted?'Total a pagar:':'Subtotal provisório (frete não incluído):';
 			document.getElementById('guest-subtotal').textContent = `R$ ${subtotal.toFixed(2)}`;
-			document.getElementById('guest-total').textContent = `R$ ${total.toFixed(2)}` + (quoted ? '' : ' + frete');
+			document.getElementById('guest-total').textContent = `R$ ${total.toFixed(2)}` + (pickup || quoted ? '' : ' + frete');
 			document.getElementById('guest-discount-row').classList.toggle('hidden', discount === 0);
 			if (discount > 0) document.getElementById('guest-discount').textContent = `- R$ ${discount.toFixed(2)}`;
 
                         const shippingRow = document.getElementById('guest-shipping-row');
                         const shippingValue = document.getElementById('guest-shipping');
-                        if (!quoted) {
+                        if (pickup || !guestFulfillmentSelect.value) {
+                            shippingRow.classList.add('hidden');
+                        } else if (!quoted) {
                             shippingRow.classList.remove('hidden');
                             shippingValue.textContent = window.freightQuoteState === 'LOADING' ? 'Calculando...'
-                                : window.freightQuoteState === 'ERROR' ? 'Confirme o endereço para calcular o frete.'
-                                : window.guestCurrentLatLng ? 'Confirme o local para calcular o frete.' : 'Aguardando endereço...';
+                                : window.freightQuoteState === 'ERROR' ? 'Frete final não validado. Confira o endereço para calcular o frete.'
+                                : window.guestCurrentLatLng ? 'Frete final pendente de confirmação.' : 'Aguardando endereço...';
                         } else if (window.freteACombinar) {
                             shippingValue.textContent = 'A Combinar';
                             shippingRow.classList.remove('hidden');
@@ -3304,54 +3391,24 @@
             const name = guestNameInput.value.trim();
             const phone = guestPhoneInput.value.trim();
             const paymentMethod = guestPaymentMethodSelect.value;
-            const street = document.getElementById('guest-address-street').value.trim();
-            const numberInputValue = document.getElementById('guest-address-number').value.trim();
-            const noNumber = document.getElementById('guest-address-no-number')?.checked || false;
-            const number = noNumber ? 'S/N' : numberInputValue;
-            const complement = document.getElementById('guest-address-complement').value.trim();
-            const reference = document.getElementById('guest-address-reference')?.value.trim() || '';
-            const neighborhood = document.getElementById('guest-address-neighborhood').value.trim();
-            const city = document.getElementById('guest-address-city').value.trim();
-            const zip = document.getElementById('guest-address-zip').value.trim();
-            const nickname = document.getElementById('guest-address-nickname').value.trim();
-            const guestStep3Visible = !document.getElementById('guest-address-step3')?.classList.contains('hidden');
-
-            if (!guestStep3Visible) {
-                showToast('Confirme o local para avançar ao preenchimento do endereço.', true);
-                window.showGuestAddressStep?.(2);
-                window.showGuestMapWarning?.('Confirme o local para calcular o frete.');
+            const fulfillment = guestFulfillmentSelect.value;
+            if (!guestFulfillmentOptions(publicStore).includes(fulfillment)) {
+                showToast('Selecione uma modalidade de atendimento disponível.', true);
                 return;
             }
-
-            if (!name || !phone || !paymentMethod || !street || (!noNumber && !numberInputValue) || !neighborhood || !city || !nickname) {
+            if (!name || !phone || !paymentMethod) {
                 showToast('Preencha todos os campos obrigatórios (*).', true);
                 return;
             }
-
-            if (!window.guestManualAddressLocationConfirmed) {
-                showToast('É preciso confirmar o local no mapa antes de finalizar.', true);
-                window.showGuestMapWarning?.('É preciso confirmar o local no mapa antes de finalizar.');
-                window.showGuestAddressStep?.(2);
-                return;
-            }
-
-            if (!window.guestCurrentLatLng || typeof window.guestCurrentLatLng.lat === 'undefined' || typeof window.guestCurrentLatLng.lng === 'undefined') {
-                showToast('Confirme a localização no mapa antes de finalizar.', true);
-                window.showGuestMapWarning?.('Confirme o local para calcular o frete.');
-                window.showGuestAddressStep?.(2);
-                return;
-            }
-
-            let fullAddress = `${street}${number ? ', ' + number : ''}${complement ? ' - ' + complement : ''}${reference ? ' - Ref: ' + reference : ''}${neighborhood ? ', ' + neighborhood : ''}${city ? ', ' + city : ''}${zip ? ' - CEP: ' + zip : ''}`;
-            if (nickname) fullAddress += ` (${nickname})`;
-
-            document.getElementById('guest-address-full').value = fullAddress;
+            const fullAddress=fulfillment==='delivery'?window.guestDeliveryAddress():'Retirar na Loja';
+            const selectedGeneration=window.guestFreightGeneration;
+            const selectedPoint=window.normalizeGuestLatLng(window.guestCurrentLatLng);
+            const initiatingIdentity=checkoutIdentity.get();
 
 			sendWhatsappButton.disabled = true;
 			sendWhatsappButton.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Processando...';
 
 			try {
-				ensureCheckoutNotBlocked();
 				await checkoutIdentity.ready();
 				const identity=checkoutIdentity.get();
 				const selection=paymentSelection(paymentMethod,identity.mode===CHECKOUT_MODES.GUEST && !!identity.token);
@@ -3359,16 +3416,31 @@
 				const cartAtInspection=cart;
 				const prior=await inspectCurrentGuestPayment();
 				if(cart!==cartAtInspection || !cart.length)return;
+                const currentIdentity=checkoutIdentity.get();
+                if (initiatingIdentity.token!==identity.token || initiatingIdentity.revision!==identity.revision ||
+                    identity.token!==currentIdentity.token || identity.revision!==currentIdentity.revision)
+                    throw new Error('A identificação mudou. Selecione novamente como continuar.');
 				showGuestPendingPayment(prior);
 				if(prior.blocked) {showToast(prior.message,true);return;}
 				if(prior.registered && recoverRegisteredCheckout(prior))return;
+                if (fulfillment!==guestFulfillmentSelect.value || selectedGeneration!==window.guestFreightGeneration)
+                    throw new Error('O destino mudou. Confira o endereço e confirme novamente.');
+                if (fulfillment==='delivery') {
+                    const draft=window.readGuestDeliveryDraft();
+                    if (window.guestAddressStep!==3 || !fullAddress || !draft.nickname.trim())
+                        throw new Error('Confira o destino e preencha os campos obrigatórios (*).');
+                    if (fullAddress!==window.guestDeliveryAddress() || !window.guestDeliveryIsVerified(fullAddress,selectedPoint) || window.freightQuoteState!=='READY')
+                        throw new Error('Confirme o destino e calcule o frete final antes de continuar.');
+                    document.getElementById('guest-address-full').value=fullAddress;
+                }
 				await finalizeOrder({
 					clienteNome: name,
 					clienteEndereco: fullAddress,
 					telefone: phone,
 					formaPagamento: selection.forma,
 					paymentMode: selection.mode,
-					pendingPaymentId: prior.paymentId || null
+					pendingPaymentId: prior.paymentId || null,
+                    acceptedGuestPoint: selectedPoint
 				}, null, false);
 
 			} catch (error) {
@@ -3413,7 +3485,31 @@
                 accepted: document.getElementById(isPlatform ? 'platform-whatsapp-consent' : 'guest-whatsapp-consent')?.checked === true,
                 version: 'order-confirmation-v1',
             };
-            await revalidateCheckoutBeforeFinalSubmit(clientInfo);
+            const pickup = clientInfo.clienteEndereco === 'Retirar na Loja';
+            const deliveryPoint = pickup || clientInfo.checkoutAddressId ? undefined :
+                window.normalizeGuestLatLng(isPlatform ? window.currentLatLng : clientInfo.acceptedGuestPoint) || undefined;
+            const displayedSubtotal = cart.reduce((sum, item) => sum + (item.preco * item.quantity), 0);
+            const displayedDiscount = appliedCupom?.valorDesconto || 0;
+            const acceptedQuote = checkoutQuoteSnapshot(pickup, isPlatform, displayedSubtotal, displayedDiscount);
+            const confirmationGeneration = window.guestFreightGeneration;
+            const confirmingIdentity=checkoutIdentity.get();
+            if(!pickup && !isPlatform && (!deliveryPoint || !window.guestDeliveryIsVerified(clientInfo.clienteEndereco,deliveryPoint)))
+                throw new Error('Confira novamente o endereço e o marcador.');
+            await revalidateCheckoutBeforeFinalSubmit(clientInfo, deliveryPoint);
+            const updatedSubtotal = cart.reduce((sum, item) => sum + (item.preco * item.quantity), 0);
+            const updatedDiscount = appliedCupom?.valorDesconto || 0;
+            const currentQuote = checkoutQuoteSnapshot(pickup, isPlatform, updatedSubtotal, updatedDiscount);
+            updateAllSummaries();
+            if (currentQuote.freightMode === 'UNQUOTED' ||
+                currentQuote.freightMode !== acceptedQuote.freightMode ||
+                currentQuote.freightCents !== acceptedQuote.freightCents ||
+                currentQuote.totalCents !== acceptedQuote.totalCents ||
+                currentQuote.subtotalCents !== acceptedQuote.subtotalCents ||
+                currentQuote.discountCents !== acceptedQuote.discountCents) {
+                showToast('Confira o frete, o desconto e o total atualizados. Clique em confirmar novamente.', true);
+                return;
+            }
+
             const online = clientInfo.formaPagamento === 'Online';
             const guest=!isPlatform && checkoutIdentity.get().mode===CHECKOUT_MODES.GUEST && !!checkoutIdentity.get().token;
             if (!isPlatform && !guest) throw new Error('Selecione novamente como continuar.');
@@ -3434,6 +3530,7 @@
                 lojaId: STORE_ID,
                 checkoutIdentityToken:checkoutIdentity.get().token,
                 ...savedAddressFields(clientInfo),
+                ...(deliveryPoint ? {deliveryPoint} : {}),
                 whatsappConsent,
                 cliente: {
                     id: clientId || null,
@@ -3441,7 +3538,21 @@
                     endereco: clientInfo.clienteEndereco,
                     telefone: clientInfo.telefone,
                 },
-                ...(online || clientInfo.paymentMode ? {idempotencyKey:paymentAttempt(),delivery:{pickup:clientInfo.clienteEndereco==='Retirar na Loja',address:isPlatform ? pendingOrderDetails?.address : {cep:document.getElementById('guest-address-zip')?.value,street:document.getElementById('guest-address-street')?.value,number:document.getElementById('guest-address-no-number')?.checked ? 'S/N' : document.getElementById('guest-address-number')?.value,neighborhood:document.getElementById('guest-address-neighborhood')?.value,complement:document.getElementById('guest-address-complement')?.value},lat:(isPlatform ? window.currentLatLng : window.guestCurrentLatLng)?.lat,lng:(isPlatform ? window.currentLatLng : window.guestCurrentLatLng)?.lng}} : {}),
+                ...(online || clientInfo.paymentMode ? {
+                    idempotencyKey: paymentAttempt(),
+                    delivery: pickup && !isPlatform ? {pickup: true} : {
+                        pickup,
+                        address: isPlatform ? pendingOrderDetails?.address : {
+                            cep: document.getElementById('guest-address-zip')?.value,
+                            street: document.getElementById('guest-address-street')?.value,
+                            number: document.getElementById('guest-address-no-number')?.checked ? 'S/N' : document.getElementById('guest-address-number')?.value,
+                            neighborhood: document.getElementById('guest-address-neighborhood')?.value,
+                            complement: document.getElementById('guest-address-complement')?.value,
+                        },
+                        lat: deliveryPoint?.lat,
+                        lng: deliveryPoint?.lng,
+                    },
+                } : {}),
                 pagamento: {
                     forma: clientInfo.formaPagamento,
                     ...(clientInfo.paymentMode ? {mode: clientInfo.paymentMode} : {}),
@@ -3449,19 +3560,41 @@
                 itens: cart.map(item => ({ produtoId: item.id, nome: item.nome, quantity: item.quantity, preco: item.preco })),
                 subtotal,
                 desconto,
-                valorFrete: chargedFreight(clientInfo.clienteEndereco === "Retirar na Loja"),
-                distanciaFreteKm: window.distanciaFreteKm,
+                valorFrete: chargedFreight(pickup),
+                distanciaFreteKm: pickup && !isPlatform ? null : window.distanciaFreteKm,
+                acceptedQuote,
                 cupom: cupomData,
                 origem: isPlatform ? 'Plataforma' : 'Cardapio Online',
                 status: 'Pendente',
             };
 
             try {
-                const response = await fetch(`${API_BASE_URL}/checkout/confirmar?lojaId=${encodeURIComponent(STORE_ID)}`, {
+                const headers=await checkoutHeaders(online,checkoutIdentity);
+                const currentIdentity=checkoutIdentity.get();
+                if (confirmingIdentity.token!==currentIdentity.token || confirmingIdentity.revision!==currentIdentity.revision ||
+                    confirmationGeneration!==window.guestFreightGeneration || (!pickup&&!isPlatform&&
+                    (window.guestDeliveryAddress()!==clientInfo.clienteEndereco || !window.guestDeliveryIsVerified(clientInfo.clienteEndereco,deliveryPoint))))
+                    throw new Error('O destino mudou. Confira o endereço e confirme novamente.');
+                const response = await fetch(`${API_BASE_URL}/checkout/v2/confirmar?lojaId=${encodeURIComponent(STORE_ID)}`, {
                     method: 'POST',
-                    headers: await checkoutHeaders(online,checkoutIdentity),
+                    headers,
                     body: JSON.stringify(orderData)
                 });
+                if ([404, 409, 503].includes(response.status)) {
+                    const failure = await response.clone().json().catch(() => null);
+                    if (response.status === 404 && failure?.ok !== false) {
+                        showToast('A confirmação está indisponível nesta versão. Atualize o cardápio nesta mesma aba e tente novamente.', true);
+                        return;
+                    }
+                    if (['CHECKOUT_QUOTE_CHANGED', 'FREIGHT_CHANGED', 'PRICE_CHANGED', 'CART_CHANGED'].includes(failure?.code)) {
+                        showToast(failure.message || 'Confira os valores e confirme novamente.', true);
+                        return;
+                    }
+                    if (response.status === 503) {
+                        showToast(failure?.code === 'CHECKOUT_PAUSED' ? failure.message : 'A confirmação está temporariamente indisponível. Tente novamente nesta mesma aba.', true);
+                        return;
+                    }
+                }
 
                 const responseData = await response.json().catch(() => ({}));
                 if (!response.ok) {
@@ -3613,9 +3746,30 @@
 		import { db, doc, getDoc } from './firebaseClientConfig.js?v=20261015-persistence';
 	</script>
 
-	<script>
+	<script type="module">
 	// ==================== CÁLCULO DE FRETE E MAPA PARA VISITANTES ====================
+    import {addressFromMap,useMapAddress,destinationNotice,sameDeliveryPoint,buildGuestDeliveryAddress,verifiedQuoteRequest,createDestinationQuoteFlow} from './checkout-delivery-destination.mjs';
     let guestMap, guestGeocoder, guestPlaceAutocomplete, guestMapIdleListener;
+    let guestRequestedPoint=null,guestLookupGeneration=0,guestIntentGeneration=0,guestCandidate=null;
+    const guestQuoteFlow=createDestinationQuoteFlow();
+    const quoteButtons=()=>['guest-address-step2-confirm-btn','guest-address-final-quote-btn'].map(id=>document.getElementById(id)).filter(Boolean);
+    const updateQuoteButtons=()=>quoteButtons().forEach(button=>{button.disabled=guestQuoteFlow.pending;});
+    const guestDestinationNotice=(message='')=>{
+        const node=document.getElementById('guest-destination-notice');
+        node.textContent=message;node.classList.toggle('hidden',!message);
+    };
+    window.readGuestDeliveryDraft=()=>snapshotGuestAddressFormData();
+    window.guestDeliveryAddress=()=>buildGuestDeliveryAddress(snapshotGuestAddressFormData());
+    window.guestDeliveryIsVerified=(address=window.guestDeliveryAddress(),point=normalizeGuestLatLng(window.guestCurrentLatLng))=>
+        !!window.guestManualAddressLocationConfirmed && window.guestDeliveryAddress()===address &&
+        sameDeliveryPoint(window.guestCurrentLatLng,point) && guestQuoteFlow.accepted(address,point);
+    window.invalidateGuestDestination=(state='UNQUOTED')=>{
+        guestQuoteFlow.invalidate();updateQuoteButtons();
+        window.guestManualAddressLocationConfirmed=false;
+        window.invalidateCheckoutFreight(state);
+        syncGuestAddressFlowState({locationConfirmed:false});
+        window.updateAllSummaries();
+    };
 
     function createInitialGuestAddressFlowState() {
         return {
@@ -3678,6 +3832,7 @@
         Object.assign(window.guestAddressFlowState, nextState);
         window.guestAddressFlowState.formData = snapshotGuestAddressFormData();
         window.guestAddressFlowState.locationConfirmed = !!window.guestManualAddressLocationConfirmed;
+        window.guestAddressFlowState.verifiedDestinationVersion = window.guestDeliveryIsVerified()?1:0;
         if (guestPlaceAutocomplete?.value) {
             window.guestAddressFlowState.autocompleteSelection = guestPlaceAutocomplete.value;
         }
@@ -3735,109 +3890,72 @@
     }
     window.normalizeGuestLatLng = normalizeGuestLatLng;
 
-    async function updateGuestShippingAndSummary(latlng) {
-        window.invalidateCheckoutFreight('LOADING');
-        const generation = window.guestFreightGeneration;
-        const normalizedLatLng = normalizeGuestLatLng(latlng);
-        if (!normalizedLatLng) {
-            console.warn('Coordenadas inválidas para cálculo de frete do visitante:', latlng);
-            window.guestCurrentLatLng = null;
-            window.invalidateCheckoutFreight();
-            window.persistCheckoutState?.();
-            window.updateAllSummaries();
+    async function updateGuestShippingAndSummary() {
+        if(document.getElementById('guest-fulfillment').value!=='delivery' || window.guestAddressStep!==3) return;
+        const point=normalizeGuestLatLng(window.guestCurrentLatLng);
+        const address=window.guestDeliveryAddress();
+        if(!point || !address) {
+            guestDestinationNotice('Precisamos da rua, número (ou sem número), bairro e cidade para validar o frete final.');
             return;
         }
-
-        window.guestCurrentLatLng = normalizedLatLng;
-        window.persistCheckoutState?.();
-        window.updateAllSummaries();
-
-        try {
-            const resultado = await window.calcularFreteParaEndereco(normalizedLatLng);
-            if (generation !== window.guestFreightGeneration) return;
-            window.applyCheckoutFreight(resultado);
-            window.persistCheckoutState?.();
-            window.showToast(`Frete: ${window.freightDisplayValue()}`);
-            window.clearCheckoutBlockingIssue?.('frete');
-        } catch (error) {
-            if (generation !== window.guestFreightGeneration) return;
-            console.error('Falha ao calcular frete para visitante:', error);
-            const fallbackMessage = 'Não foi possível calcular o frete para este endereço.';
-            const friendlyMessage = window.mapCriticalCheckoutError?.(error, fallbackMessage) || error?.message || fallbackMessage;
-            window.setCheckoutBlockingIssue?.('frete', friendlyMessage);
-            window.showToast(friendlyMessage, true);
-            window.invalidateCheckoutFreight('ERROR');
-            window.persistCheckoutState?.();
-        } finally {
-            window.updateAllSummaries();
-        }
+        if(window.freightQuoteState==='READY' && window.guestDeliveryIsVerified()) return;
+        let quoteGeneration;
+        const stillCurrent=()=>quoteGeneration===window.guestFreightGeneration && window.guestAddressStep===3 &&
+            document.getElementById('guest-fulfillment').value==='delivery' &&
+            window.guestDeliveryAddress()===address && sameDeliveryPoint(window.guestCurrentLatLng,point);
+        await guestQuoteFlow.verify({address,point,
+            invoke:snapshot=>window.requestVerifiedGuestFreight(snapshot,stillCurrent),
+            isCurrent:stillCurrent,
+            onStart(){
+                window.guestManualAddressLocationConfirmed=false;
+                window.invalidateCheckoutFreight('LOADING');quoteGeneration=window.guestFreightGeneration;
+                updateQuoteButtons();window.updateAllSummaries();
+            },
+            onSuccess(quote){
+                window.applyCheckoutFreight(quote);
+                if(!destinationNotice(snapshotGuestAddressFormData(),guestCandidate))guestDestinationNotice();
+                window.guestManualAddressLocationConfirmed=true;
+                window.clearCheckoutBlockingIssue?.('frete');
+            },
+            onError(error){
+                window.invalidateCheckoutFreight('ERROR');
+                const discrepancy=destinationNotice(snapshotGuestAddressFormData(),guestCandidate);
+                guestDestinationNotice([discrepancy,error?.message || 'Não foi possível validar o frete final para este endereço.'].filter(Boolean).join(' '));
+            },
+            onFinish(){
+                updateQuoteButtons();window.updateAllSummaries();syncGuestAddressFlowState();
+            }
+        });
     }
     window.updateGuestShippingAndSummary = updateGuestShippingAndSummary;
 
-    function fillGuestAddressFields(place) {
-        const rawComponents = place?.addressComponents || place?.address_components || [];
-        const normalizeComponent = (component) => {
-            if (!component) return null;
-            const name = component.long_name || component.longName || component.name || component.short_name || component.shortName;
-            return {
-                value: name || '',
-                types: component.types || [],
-            };
-        };
-
-        const components = rawComponents.map(normalizeComponent).filter(Boolean);
-        const get = (type) => components.find((c) => c.types.includes(type))?.value?.trim() || '';
-
-        const formattedAddress = place?.formattedAddress || place?.formatted_address || '';
-        const streetFromPlace = get('route') || formattedAddress.split(',')[0]?.trim();
-        const numberFromPlace = get('street_number');
-        const neighborhoodFromPlace = get('sublocality_level_1') || get('neighborhood') || get('political');
-        const cityFromPlace = get('administrative_area_level_2');
-        const zipFromPlace = get('postal_code');
-
-        const streetInput = document.getElementById('guest-address-street');
-        const numberInput = document.getElementById('guest-address-number');
-        const neighborhoodInput = document.getElementById('guest-address-neighborhood');
-        const cityInput = document.getElementById('guest-address-city');
-        const zipInput = document.getElementById('guest-address-zip');
-
-        if (streetFromPlace && streetInput) streetInput.value = streetFromPlace;
-        if (numberFromPlace && numberInput && !numberInput.value) numberInput.value = numberFromPlace;
-        if (neighborhoodFromPlace && neighborhoodInput) neighborhoodInput.value = neighborhoodFromPlace;
-        if (cityInput) {
-            cityInput.value = cityFromPlace || cityInput.value || 'Goiânia';
-        }
-        if (zipFromPlace && zipInput && !zipInput.value) zipInput.value = zipFromPlace;
-
-        const fullInput = document.getElementById('guest-address-full');
-        if (fullInput) fullInput.value = formattedAddress || fullInput.value || '';
-        syncGuestAddressFlowState();
+    function syncGuestMarker(point) {
+        if(sameDeliveryPoint(window.guestCurrentLatLng,point)) return;
+        ++guestLookupGeneration;guestCandidate=null;
+        window.guestCurrentLatLng=point;
+        if(guestQuoteFlow.pending || window.guestManualAddressLocationConfirmed || window.freightQuoteState!=='UNQUOTED') window.invalidateGuestDestination();
+        guestDestinationNotice();
     }
 
     function reverseGeocodeGuest(latlng) {
-        const normalizedLatLng = normalizeGuestLatLng(latlng);
-        if (!normalizedLatLng) {
-            showToast('Erro ao obter coordenadas do endereço. Tente novamente.', true);
-            return;
-        }
-
-        if (!guestGeocoder) {
-            guestGeocoder = new google.maps.Geocoder();
-        }
-
-        const geocodeGeneration = window.guestGeocodeGeneration = (window.guestGeocodeGeneration || 0) + 1;
-        const quoteGeneration = window.guestFreightGeneration;
-        guestGeocoder.geocode({ location: normalizedLatLng }, (results, status) => {
-            if (window.guestAddressStep !== 2 || geocodeGeneration !== window.guestGeocodeGeneration || quoteGeneration !== window.guestFreightGeneration) return;
-		    if (status === 'OK' && results[0]) {
-                fillGuestAddressFields(results[0]);
-                window.guestCurrentLatLng = normalizedLatLng;
-                window.guestManualAddressLocationConfirmed = false;
-                window.invalidateCheckoutFreight();
-                window.updateAllSummaries();
-                showGuestMapWarning('Mova o mapa para ajustar o pino no local da entrega.');
-                syncGuestAddressFlowState({ locationConfirmed: false });
-            }
+        const point=normalizeGuestLatLng(latlng);
+        if (!point || window.guestAddressStep!==2 || sameDeliveryPoint(guestRequestedPoint,point)) return;
+        guestRequestedPoint=point;
+        guestGeocoder=guestGeocoder || new google.maps.Geocoder();
+        const lookup=++guestLookupGeneration;
+        const intent=guestIntentGeneration;
+        const draftAtStart=snapshotGuestAddressFormData();
+        guestGeocoder.geocode({location:point},(results,status)=>{
+            if(lookup!==guestLookupGeneration || intent!==guestIntentGeneration || !sameDeliveryPoint(window.guestCurrentLatLng,point) ||
+                document.getElementById('guest-fulfillment').value!=='delivery') return;
+            guestCandidate=status==='OK'&&results[0]?addressFromMap(results[0]):null;
+            const draft=snapshotGuestAddressFormData();
+            const next=window.guestAddressStep===2 && guestCandidate && JSON.stringify(draft)===JSON.stringify(draftAtStart)
+                ?useMapAddress(draft,guestCandidate,'reverse'):draft;
+            if(next!==draft) applyGuestAddressFormData(next);
+            syncGuestAddressFlowState();
+            if(window.freightQuoteState!=='ERROR')
+                guestDestinationNotice(destinationNotice(draft,guestCandidate,{suggested:next!==draft,unknown:!guestCandidate}));
         });
     }
 
@@ -3853,15 +3971,15 @@
             guestPlaceAutocomplete.className = 'w-full border rounded-lg px-4 py-3 focus:outline-none focus:ring-2 focus:ring-pink-500';
             guestPlaceAutocomplete.setAttribute('placeholder', 'Digite o endereço para entrega...');
             guestPlaceAutocomplete.addEventListener('gmp-select', async ({ placePrediction }) => {
+                const intent=++guestIntentGeneration;
                 const place = placePrediction.toPlace();
                 await place.fetchFields({ fields: ['location', 'formattedAddress', 'addressComponents'] });
-                if (!place.location) return;
+                if (!place.location || intent!==guestIntentGeneration || document.getElementById('guest-fulfillment').value!=='delivery' || window.guestAddressStep!==1) return;
                 const coords = { lat: place.location.lat(), lng: place.location.lng() };
-                fillGuestAddressFields(place);
-                window.guestCurrentLatLng = coords;
-                window.guestManualAddressLocationConfirmed = false;
-                window.invalidateCheckoutFreight();
-                window.updateAllSummaries();
+                ++guestLookupGeneration;guestRequestedPoint=null;guestCandidate=null;
+                applyGuestAddressFormData(useMapAddress(snapshotGuestAddressFormData(),addressFromMap(place),'selection'));
+                window.guestCurrentLatLng=coords;
+                window.invalidateGuestDestination();guestDestinationNotice();
                 syncGuestAddressFlowState({ currentStep: 2, locationConfirmed: false });
                 showGuestAddressStep(2);
                 await window.initGuestAddressMap(coords);
@@ -3886,12 +4004,13 @@
             showToast('Geolocalização não suportada.', true);
             return;
         }
+        const intent=++guestIntentGeneration;
         navigator.geolocation.getCurrentPosition(async (pos) => {
+            if(intent!==guestIntentGeneration || window.guestAddressStep!==1 || document.getElementById('guest-fulfillment').value!=='delivery') return;
             const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-            window.guestCurrentLatLng = coords;
-            window.guestManualAddressLocationConfirmed = false;
-            window.invalidateCheckoutFreight();
-            window.updateAllSummaries();
+            ++guestLookupGeneration;guestRequestedPoint=null;guestCandidate=null;
+            window.guestCurrentLatLng=coords;
+            window.invalidateGuestDestination();guestDestinationNotice();
             syncGuestAddressFlowState({ currentStep: 2, locationConfirmed: false });
             showGuestAddressStep(2);
             await window.initGuestAddressMap(coords);
@@ -3933,6 +4052,11 @@
             if (!guestMap) {
                 guestMap = new Map(mapDiv, { center: defaultCenter, zoom: 17, mapId: 'DEMO_MAP_ID', gestureHandling: 'greedy' });
                 if (guestMapIdleListener) google.maps.event.removeListener(guestMapIdleListener);
+                guestMap.addListener('center_changed',()=>{
+                    if(window.guestAddressStep!==2 || document.getElementById('guest-fulfillment').value!=='delivery') return;
+                    const center=normalizeGuestLatLng(guestMap.getCenter());
+                    if(center && !sameDeliveryPoint(window.guestCurrentLatLng,center)) syncGuestMarker(center);
+                });
                 guestMapIdleListener = guestMap.addListener('idle', () => {
                     const center = guestMap.getCenter();
                     if (!center) return;
@@ -3951,24 +4075,27 @@
     }
 
     window.initGuestAddressFlow = async function() {
+        if (document.getElementById('guest-fulfillment').value !== 'delivery') return;
         window.guestAddressFlowState = window.guestAddressFlowState || createInitialGuestAddressFlowState();
         applyGuestAddressFormData(window.guestAddressFlowState.formData || {});
-        window.guestManualAddressLocationConfirmed = !!window.guestAddressFlowState.locationConfirmed;
+        window.guestManualAddressLocationConfirmed = false;
         try {
             await initGuestAddressStep1Search();
         } catch (error) {
             console.error('Falha ao iniciar busca de endereço do visitante:', error);
         }
         const step = window.guestAddressFlowState.currentStep || 1;
+        if (document.getElementById('guest-fulfillment').value !== 'delivery') return;
         showGuestAddressStep(step);
         if (step === 2 && normalizeGuestLatLng(window.guestCurrentLatLng)) {
             await window.initGuestAddressMap(window.guestCurrentLatLng);
-        } else if (step === 3 && window.guestManualAddressLocationConfirmed && normalizeGuestLatLng(window.guestCurrentLatLng)) {
-            // A restored address can be reused; its previous quote cannot.
-            await window.updateGuestShippingAndSummary(window.guestCurrentLatLng);
+        } else if (step===3 && window.resumingVerifiedGuestDestination) {
+            const resume=window.resumingVerifiedGuestDestination;window.resumingVerifiedGuestDestination=null;
+            if(buildGuestDeliveryAddress(resume.formData)===window.guestDeliveryAddress() &&
+               sameDeliveryPoint(resume.point,window.guestCurrentLatLng)) await updateGuestShippingAndSummary();
         }
         if (!window.guestManualAddressLocationConfirmed) {
-            showGuestMapWarning('Confirme o local para calcular o frete.');
+            showGuestMapWarning('Confirme o local para calcular o frete final.');
         } else {
             clearGuestMapWarning();
         }
@@ -3984,15 +4111,13 @@
         });
 
     // Editing delivery fields invalidates the price, not the customer's draft.
-    ['guest-address-street', 'guest-address-number', 'guest-address-no-number', 'guest-address-neighborhood', 'guest-address-city', 'guest-address-zip']
+    ['guest-address-street', 'guest-address-number', 'guest-address-no-number', 'guest-address-neighborhood', 'guest-address-city', 'guest-address-zip', 'guest-address-reference', 'guest-address-complement', 'guest-address-nickname']
         .forEach(id => {
             const input = document.getElementById(id);
             const invalidate = () => {
-                window.guestManualAddressLocationConfirmed = false;
-                window.invalidateCheckoutFreight();
-                syncGuestAddressFlowState({locationConfirmed:false});
-                window.updateAllSummaries();
-                showGuestMapWarning('Confirme o local para calcular o frete.');
+                window.invalidateGuestDestination();
+                guestDestinationNotice(destinationNotice(snapshotGuestAddressFormData(),guestCandidate) ||
+                    'Destino alterado. Confirme novamente para calcular o frete final.');
             };
             input?.addEventListener('input', invalidate);
             input?.addEventListener('change', invalidate);
@@ -4037,48 +4162,15 @@
     window.aguardarGoogleMaps = aguardarGoogleMaps;
 
 	// Função para calcular frete usando Google Distance Matrix API
-	async function calcularFreteParaEndereco(destinoLatLng) {
+	async function calcularFreteParaEndereco(destinoLatLng,address,token) {
         if(window.publicStoreConfig && !window.publicStoreConfig.delivery.available) throw new Error('Entrega indisponível nesta loja.');
-        if (window.dadosFrete && window.freteACombinar) {
-            return {valorFrete: 0, freteACombinar: true, distanciaKm: null};
-        }
-        if (!destinoLatLng || !Number.isFinite(destinoLatLng.lat) || Math.abs(destinoLatLng.lat) > 90 ||
-            !Number.isFinite(destinoLatLng.lng) || Math.abs(destinoLatLng.lng) > 180) {
-            throw new Error('Coordenadas do endereço de entrega inválidas.');
-        }
-        let requestBody = {clienteLat: destinoLatLng.lat, clienteLng: destinoLatLng.lng};
-        if (window.dadosFrete) {
-            const loja = {lat: Number(window.dadosFrete.lat), lng: Number(window.dadosFrete.lng)};
-            if (window.dadosFrete.lat == null || window.dadosFrete.lng == null ||
-                String(window.dadosFrete.lat).trim() === '' || String(window.dadosFrete.lng).trim() === '' ||
-                !Number.isFinite(loja.lat) || Math.abs(loja.lat) > 90 ||
-                !Number.isFinite(loja.lng) || Math.abs(loja.lng) > 180) {
-                throw new Error('Coordenadas da loja inválidas. Corrija latitude e longitude em Configurações → Frete.');
-            }
-            await window.aguardarGoogleMaps();
-            const distanceKm = await new Promise((resolve, reject) => {
-                const service = new google.maps.DistanceMatrixService();
-                service.getDistanceMatrix({
-                    origins: [loja], destinations: [destinoLatLng],
-                    travelMode: google.maps.TravelMode.DRIVING,
-                    unitSystem: google.maps.UnitSystem.METRIC
-                }, (response, status) => {
-                    if (status !== 'OK' || response?.rows?.[0]?.elements?.[0]?.status !== 'OK') {
-                        console.error('Erro no Google Distance Matrix:', status, response);
-                        return reject(new Error('Não foi possível calcular a distância de entrega.'));
-                    }
-                    resolve(response.rows[0].elements[0].distance.value / 1000);
-                });
-            });
-            requestBody = {distanciaKm: distanceKm};
-        }
+        const requestBody=verifiedQuoteRequest(address,destinoLatLng,token);
         const response = await fetch(`${window.API_BASE_URL}/frete/calcular?lojaId=${encodeURIComponent(window.STORE_ID)}`, {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify(requestBody)
+            method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(requestBody)
         });
-        const quote = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(quote.message || 'Não foi possível calcular o frete.');
+        const quote=await response.json().catch(()=>({}));
+        if(quote.code==='FREIGHT_INVALID') throw new Error('O endereço e o marcador não puderam ser validados juntos. Ajuste o pino ou confira o endereço e confirme novamente.');
+        if(!response.ok) throw new Error(quote.message || 'Não foi possível validar o endereço e o marcador para calcular o frete final.');
         return quote;
     }
     window.calcularFreteParaEndereco = calcularFreteParaEndereco;

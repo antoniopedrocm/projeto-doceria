@@ -1,8 +1,9 @@
 const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process');
 const {test}=require('node:test');
 const {initializeTestEnvironment,assertSucceeds,assertFails}=require('@firebase/rules-unit-testing');
-const {doc,collection,getDoc,getDocs,setDoc,updateDoc}=require('firebase/firestore');
+const {doc,collection,getDoc,getDocs,setDoc,updateDoc,deleteDoc}=require('firebase/firestore');
 const rules=fs.readFileSync(path.join(__dirname,'../firestore.rules'),'utf8');
+const confirmationPath='checkoutPayments/_confirmations/orders/fixture';
 async function environment(projectId,source=rules){
  const env=await initializeTestEnvironment({projectId,firestore:{host:'127.0.0.1',port:8080,rules:source}});
  await env.withSecurityRulesDisabled(async context=>{
@@ -16,7 +17,7 @@ async function environment(projectId,source=rules){
    await setDoc(doc(db,'lojas',store,'configuracoes','config'),{public:true});
    await setDoc(doc(db,'lojas',store,'contas_a_receber','fixture'),{valor:10,status:'Pendente'});
   }
-  for(const p of ['checkoutPayments/payment-fixture','checkoutPayments/_identity/contexts/context-fixture','checkoutReceipts/receipt-fixture','checkoutNotificationAttempts/attempt-fixture','integrations/paymentReconciliation/operations/fixture'])await setDoc(doc(db,p),{storeId:'boundary-b',private:true});
+  for(const p of ['checkoutPayments/payment-fixture','checkoutPayments/_identity/contexts/context-fixture',confirmationPath,'checkoutReceipts/receipt-fixture','checkoutNotificationAttempts/attempt-fixture','integrations/paymentReconciliation/operations/fixture'])await setDoc(doc(db,p),{storeId:'boundary-b',private:true});
   await setDoc(doc(db,'pedidos/root-unknown'),{status:'Finalizado',total:10});
   await setDoc(doc(db,'pedidos/root-a'),{lojaId:'boundary-a',status:'Finalizado',total:10});
  });return env;
@@ -38,6 +39,11 @@ test('hardened SDK: raw financial/context data stays server-only for all clients
  try{for(const identity of [null,'customer','manager','owner']) {
   const db=(identity?env.authenticatedContext(identity):env.unauthenticatedContext()).firestore();
   for(const p of ['checkoutPayments/payment-fixture','checkoutPayments/_identity/contexts/context-fixture','checkoutReceipts/receipt-fixture','checkoutNotificationAttempts/attempt-fixture','integrations/paymentReconciliation/operations/fixture']){await assertFails(getDoc(doc(db,p)));await assertFails(setDoc(doc(db,p),{forged:true}));}
+  const confirmation=doc(db,confirmationPath);
+  await assertFails(getDoc(confirmation));
+  await assertFails(updateDoc(confirmation,{'response.total':0}));
+  await assertFails(deleteDoc(confirmation));
+  await assertFails(setDoc(doc(db,confirmationPath+'-new'),{schemaVersion:1,response:{total:0}}));
  }}finally{await env.cleanup();}
 });
 test('assigned Staff reads/writes only its stores; Owner without assignment retains general-view access',async()=>{

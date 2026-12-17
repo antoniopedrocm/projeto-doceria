@@ -3,12 +3,16 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const core = require('./freight-core');
 const source = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8');
 
 const checkout = async ({storeId, configs, distance = 2, serverDistance = 2, pickup = false, claimedFreight = 4.52}) => {
   const reads = [];
   const writes = [];
+  const hashForPrivacy = (value) => crypto.createHash('sha256').update(value).digest('hex');
+  const confirmationPath = 'checkoutPayments/_confirmations/orders/' +
+    hashForPrivacy('guest:fixture-context:'+storeId+':freight-order-fixture');
   let handler;
   const ref = (name) => ({path: name, id: name.split('/').pop(),
     collection: (id) => collection(`${name}/${id}`)});
@@ -16,16 +20,20 @@ const checkout = async ({storeId, configs, distance = 2, serverDistance = 2, pic
   const db = {doc: ref, collection,
     runTransaction: (fn) => fn({
       get: async (r) => {
-        reads.push(r.path);
+        if (r.path !== confirmationPath) reads.push(r.path);
         const data = r.path.endsWith('/produtos/p1') ? {nome: 'Bolo', preco: 59.4, estoque: 10} : configs[r.path];
         return {exists: !!data, data: () => data};
       },
       set: (r, data) => writes.push({path: r.path, data}),
+      create: (r, data) => writes.push({path: r.path, data}),
       update: (r, data) => writes.push({path: r.path, data}),
     }),
   };
   const context = { ...core, assertFulfillment:require('./store-config').assertFulfillment, resolveFreightDistance: async () => serverDistance,
     CHECKOUT_MODES:require('./checkout-identity').MODES,
+    checkoutIdentities: {read: async () => ({mode:'guest',revision:1}), ref: () => ({id:'fixture-context'})},
+    normalizeCustomerPhone: (value) => ({national:value}),
+    crypto, hashForPrivacy,
     buildCheckoutWhatsApp: require('./whatsapp-checkout').buildCheckoutWhatsApp, db, app: {post: (_url, fn) => { handler = fn; }},
     requireStoreId: () => storeId,
     getStoreConfigDoc: (id) => ref(`lojas/${id}/configuracoes/config`),
@@ -41,9 +49,11 @@ const checkout = async ({storeId, configs, distance = 2, serverDistance = 2, pic
   let status;
   let body;
   const res = {status: (s) => { status = s; return res; }, json: (b) => { body = b; return res; }};
-  await handler({headers: {}, body: {cliente: {nome: 'Teste', telefone: '62999999999', endereco: pickup ? 'Retirar na Loja' : 'Rua teste'},
+  await handler({headers: {}, body: {checkoutIdentityToken:'fixture-context',idempotencyKey:'freight-order-fixture',
+    pagamento:{mode:'AGREED_LATER',forma:'A combinar'},
+    cliente: {nome: 'Teste', telefone: '62999999999', endereco: pickup ? 'Retirar na Loja' : 'Rua teste'},
     itens: [{produtoId: 'p1', quantity: 1, preco: 59.4}], subtotal: 59.4, distanciaFreteKm: distance, valorFrete: claimedFreight}}, res);
-  return {status, body, reads, writes};
+  return {status, body, reads, writes, confirmationPath};
 };
 
 const configs = {
@@ -62,6 +72,9 @@ test('checkout real usa a loja, grava snapshot e responde o total salvo (63,92)'
   assert.equal(saved.total, result.body.total);
   assert.equal(saved.freteConfiguracao.lojaId, 'matriz');
   assert.equal(saved.distanciaFreteKm, 2);
+  const confirmation = result.writes.find((w) => w.path === result.confirmationPath).data;
+  assert.equal(confirmation.response.valorFrete, result.body.valorFrete);
+  assert.equal(confirmation.storeId, 'matriz');
   assert.ok(result.reads.every((p) => (p === 'lojas/matriz' || p.startsWith('lojas/matriz/'))));
 });
 

@@ -116,6 +116,143 @@ function canWriteStoreData(lojaId) {
   return staffCanAccessStore(lojaId) && currentUserData().get('role', '') != 'contador' && storeNotDeleting(lojaId);
 }
 
+// This compatibility applies only to Products and the reads required to open it.
+function productRoleKey(value) {
+  let key = value is string ? value.trim().lower() : '';
+  return key.matches('[a-z_ ]*') ? key : key
+    .replace('[\\x{0300}-\\x{036F}]', '')
+    .replace('[ÀÁÂÃÄÅàáâãäå]', 'a').replace('[ÈÉÊËèéêë]', 'e').replace('[ÌÍÎÏìíîï]', 'i')
+    .replace('[ÒÓÔÕÖòóôõö]', 'o').replace('[ÙÚÛÜùúûü]', 'u').replace('[Çç]', 'c');
+}
+
+function productOperatorRole(profile) {
+  let key = productRoleKey(profile.get('role', ''));
+  return key in ['dono', 'owner', 'proprietario', 'proprietaria', 'admin', 'adm',
+      'administrador', 'administradora', 'administrador master', 'administradora master',
+      'administradormaster', 'administrador_master', 'admin master', 'admin_master',
+      'master', 'adminstrador', 'adminstradora', 'superadmin', 'superadministrador', 'superadministradora'] ? 'dono'
+    : key in ['gerente', 'manager', 'gerencia', 'gestor', 'gestora'] ? 'gerente'
+    : key in ['atendente', 'colaborador', 'colaboradora', 'funcionario', 'funcionaria', 'vendedor', 'vendedora'] ? 'atendente'
+    : '';
+}
+
+function productProfileActive(profile) {
+  return profile.get('ativo', true) != false
+    && productRoleKey(profile.get('status', '')) != 'inativo'
+    && profile.get('authDisabled', false) != true
+    && profile.get('firebaseAuthDisabled', false) != true;
+}
+
+function productOperatorProfile() {
+  return exists(/databases/$(database)/documents/users/$(request.auth.uid))
+    ? currentUserData() : {};
+}
+
+function isActiveProductOperator() {
+  let profile = productOperatorProfile();
+  return productProfileActive(profile) && productOperatorRole(profile) != '';
+}
+
+function hasProductsModule(profile, role) {
+  let custom = productCustomPermissions();
+  let permissions = profile.get('permissions', {});
+  let inherited = role in ['dono', 'gerente'];
+  return custom == null ? inherited || (permissions is map && permissions.get('produtos', false) == true)
+    : custom is map && custom.get('produtos', inherited) == true;
+}
+
+function productCustomPermissions() {
+  let path = /databases/$(database)/documents/customProfiles/$(request.auth.uid);
+  let customProfile = exists(path) ? get(path).data : {};
+  return customProfile.get('permissions', null);
+}
+
+function canMoveStoreStock(lojaId) {
+  let profile = productOperatorProfile();
+  let role = productOperatorRole(profile);
+  let stores = staffStoreIds();
+  let custom = productCustomPermissions();
+  let permissions = custom == null ? profile.get('permissions', {}) : custom;
+  return role != '' && productProfileActive(profile) && hasValidProductStoreBindings(profile)
+    && (lojaId in stores || (role == 'dono' && stores.size() == 0))
+    && lojaId != '__all__' && lojaId.matches('[a-zA-Z0-9_-]{1,150}') && storeNotDeleting(lojaId)
+    && ((permissions is map && (permissions.get('pedidos', true) == true
+      // Fornecedores is an existing baseline capability for attendants in the CRM.
+      || role == 'atendente' || permissions.get('fornecedores', true) == true))
+      || hasProductsModule(profile, role));
+}
+
+function hasValidProductStoreBindings(profile) {
+  let primary = profile.get('lojaId', null);
+  return profile.get('lojaIds', []) is list && profile.get('lojas', []) is list
+    && (primary == null || primary == '' || primary is list
+      || (primary is string && primary.matches('[a-zA-Z0-9_-]{1,150}')));
+}
+
+function canManageStoreProducts(lojaId) {
+  let profile = productOperatorProfile();
+  let role = productOperatorRole(profile);
+  return role != '' && productProfileActive(profile) && hasValidProductStoreBindings(profile)
+    && (lojaId in staffStoreIds() || (role == 'dono' && staffStoreIds().size() == 0))
+    && lojaId != '__all__' && lojaId.matches('[a-zA-Z0-9_-]{1,150}')
+    && hasProductsModule(profile, role) && storeNotDeleting(lojaId);
+}
+
+function canDiscoverStoresForProducts() {
+  let profile = productOperatorProfile();
+  return productOperatorRole(profile) == 'dono' && productProfileActive(profile)
+    && hasValidProductStoreBindings(profile) && staffStoreIds().size() == 0
+    && hasProductsModule(profile, 'dono');
+}
+
+function isProductChangeLog(lojaId) {
+  let data = request.resource.data;
+  let id = data.get('productId', '');
+  return id is string && id.size() <= 1500 && id.matches('[^/]+') && id != '.' && id != '..'
+    && data.keys().hasOnly(['action', 'details', 'userEmail', 'timestamp', 'productId'])
+    && data.get('details', null) is string
+    && data.get('userEmail', '') == request.auth.token.get('email', 'N/A')
+    && data.get('timestamp', null) == request.time
+    && logMatchesProductChange(lojaId, id, data.get('action', '')) && canManageStoreProducts(lojaId);
+}
+
+function logMatchesProductChange(lojaId, id, action) {
+  let path = /databases/$(database)/documents/lojas/$(lojaId)/produtos/$(id);
+  return (action == 'Novo item adicionado em produtos' && !exists(path) && existsAfter(path))
+    || (action == 'Item atualizado em produtos' && exists(path) && existsAfter(path)
+      && get(path).data != getAfter(path).data)
+    || (action == 'Item deletado de produtos' && exists(path) && !existsAfter(path));
+}
+
+function isNonProductChangeLog(lojaId) {
+  let data = request.resource.data;
+  let action = data.get('action', '');
+  return data.keys().hasOnly(['action', 'details', 'userEmail', 'timestamp', 'lojaId'])
+    && data.get('details', null) is string && data.get('timestamp', null) is timestamp
+    && data.get('userEmail', '') == request.auth.token.get('email', 'N/A')
+    && data.get('lojaId', lojaId) == lojaId && action is string
+    && (action in ['Pedido atualizado com revalidação', 'Novo pedido criado com revalidação']
+      || action.matches('(Novo item adicionado em|Item atualizado em|Item deletado de) (categoriasFornecedores|contas_a_pagar|contas_a_receber|cupons|estoque|fiscalProducts|fornecedores|pedidos|pedidosCompra|perdasDescarte|receitas|subcategorias)'));
+}
+
+function isOnlineOrderStatusLog(lojaId) {
+  let data = request.resource.data;
+  let id = data.get('orderId', '');
+  return id is string && id.matches('[^/]+') && id != '.' && id != '..'
+    && data.keys().hasOnly(['action', 'orderId', 'lojaId', 'adminUid', 'previousStatus', 'status', 'timestamp'])
+    && data.get('action', '') == 'Status operacional de pedido online atualizado'
+    && data.get('lojaId', '') == lojaId && data.get('adminUid', '') == request.auth.uid
+    && data.get('timestamp', null) == request.time && matchesOnlineOrderChange(lojaId, id, data);
+}
+
+function matchesOnlineOrderChange(lojaId, id, data) {
+  let path = /databases/$(database)/documents/lojas/$(lojaId)/pedidos/$(id);
+  return exists(path) && existsAfter(path)
+    && data.get('previousStatus', null) == get(path).data.get('status', null)
+    && data.get('status', null) == getAfter(path).data.get('status', null)
+    && data.get('previousStatus', null) != data.get('status', null);
+}
+
 function staffCanWriteFinance(collection) {
   let profile = currentUserData();
   let custom = exists(/databases/$(database)/documents/customProfiles/$(request.auth.uid))
@@ -664,7 +801,7 @@ function isCreatingOwnClient() {
 // APENAS usuários autenticados (funcionários no CRM) podem criar, alterar ou deletar produtos.
 match /produtos/{produtoId} {
   allow read: if true;
-  allow write: if canStaffWrite();
+  // Leitura de compatibilidade de documentos legados, inclusive sem loja.
 }
 
 // PERMITE que qualquer visitante leia as configurações da loja (como valor de frete).
@@ -712,6 +849,7 @@ match /pedidos/{pedidoId} {
 match /lojas/{lojaId} {
   // O seletor do CRM lista os documentos raiz para descobrir lojas cadastradas.
   allow read: if isSignedIn();
+  allow list: if isAuthenticated() && canDiscoverStoresForProducts();
 
   // Online financial state and reservations are changed only by the backend.
   match /pedidos/{pedidoId} {
@@ -735,7 +873,25 @@ match /lojas/{lojaId} {
 
   match /produtos/{produtoId} {
     allow read: if true;
-    allow write: if (canWriteStoreData(lojaId));
+    allow create, delete: if isAuthenticated() && canManageStoreProducts(lojaId);
+    // Pedidos e Fornecedores já movimentam estoque sem administrar o catálogo.
+    allow update: if isAuthenticated() && (
+      (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['estoque', 'updatedAt'])
+        && canMoveStoreStock(lojaId))
+      || canManageStoreProducts(lojaId)
+    );
+  }
+
+  match /estoque/{documentId} {
+    allow get, write: if isAuthenticated() && canMoveStoreStock(lojaId);
+  }
+
+  match /kardex/{documentId} {
+    allow get, write: if isAuthenticated() && canMoveStoreStock(lojaId);
+  }
+
+  match /logs/{logId} {
+    allow create: if isAuthenticated() && canWriteStoreData(lojaId) && isOnlineOrderStatusLog(lojaId);
   }
 
   // Store display identity is managed by the OWNER callable, not a direct client write.
@@ -759,7 +915,11 @@ match /lojas/{lojaId} {
     match /{subcollection}/{configDocId} {
       allow get, list: if subcollection == 'cupons'
         || (staffCanAccessStore(lojaId) && (!isReadOnlyAccountant() || accountantHasModule('configuracoes')));
-      allow create, update, delete: if (canWriteStoreData(lojaId));
+      allow create, update, delete: if subcollection != 'logs' && canWriteStoreData(lojaId);
+    }
+    match /logs/{logId} {
+      allow create: if docId == 'config' && isAuthenticated()
+        && (isProductChangeLog(lojaId) || (canWriteStoreData(lojaId) && isNonProductChangeLog(lojaId)));
     }
   }
 
@@ -888,10 +1048,10 @@ match /lojas/{lojaId} {
       && collection != 'alertas'
       && collection != 'configuracoesInternas'
       && canReadStoreCollection(lojaId, collection);
-    allow write: if collection != 'pedidos' && collection != 'contas_a_pagar' && (canWriteStoreData(lojaId))
+    allow write: if !(collection in ['produtos', 'pedidos', 'contas_a_pagar', 'estoque', 'kardex', 'logs', 'configuracoes'])
+      && canWriteStoreData(lojaId)
       && (collection != 'contas_a_receber' || staffCanWriteFinance(collection))
       && collection != 'fulfillmentAudit'
-      && collection != 'configuracoes'
       && collection != 'info'
       && collection != 'pedidos'
       && collection != 'ifood'
@@ -952,6 +1112,7 @@ match /userStatusMetadata/{userId} {
 
 match /customProfiles/{userId} {
   allow read: if isSignedIn() && (!isReadOnlyAccountant() || userId == request.auth.uid);
+  allow get: if isAuthenticated() && userId == request.auth.uid && isActiveProductOperator();
   allow create, update, delete: if false;
 }
 
@@ -971,6 +1132,27 @@ match /fechamentosEntreLojas/{fechamentoId} {
   allow delete: if canDeleteFechamentoEntreLojas();
 }
 
+// Registros de identidade e eventos de auditoria são gravados pelo backend.
+match /customerAuthIdentities/{document=**} {
+  allow read, write: if false;
+}
+
+match /auditLogs/{auditId} {
+  allow get: if !resource.data.keys().hasAny(['paymentSettingsStoreId'])
+    && canReadAuditEvent(resource.data);
+  allow list, write: if false;
+}
+
+function canReadAuditEvent(data) {
+  let storeId = data.get('storeId', data.get('lojaId', ''));
+  let isFiscal = data.get('modulo', '') == 'nota-fiscal'
+    || (data.get('source', '') == 'fiscalResolveOrderPaymentMethod'
+      && data.get('action', '') == 'ORDER_PAYMENT_METHOD_RESOLVED');
+  return isFiscal && storeId is string && storeId != ''
+    && data.get('lojaId', storeId) == storeId
+    && canReadFiscalRecords(storeId);
+}
+
 // --- REGRAS PARA OUTRAS COLEÇÕES (Acesso somente para usuários autenticados no CRM) ---
 match /{collection}/{document=**} {
   allow read: if collection != 'lojas' && collection != 'integrations' && isSignedIn()
@@ -988,12 +1170,14 @@ match /{collection}/{document=**} {
     && collection != 'users'
     && collection != 'customProfiles'
     && collection != 'userStatusMetadata'
-    && (collection != 'auditLogs' || !resource.data.keys().hasAny(['paymentSettingsStoreId']))
+    && collection != 'customerAuthIdentities'
+    && collection != 'auditLogs'
     && collection != 'transferenciasEntreLojas'
     && collection != 'fechamentosEntreLojas'
     && (!isReadOnlyAccountant()
       || (collection == 'transferenciasEntreLojas' && accountantHasModule('entre-lojas')));
   allow write: if collection != 'lojas' && collection != 'integrations' && canStaffWrite()
+    && collection != 'produtos'
     && (!(collection in ['contas_a_pagar', 'contas_a_receber']) || (staffCanWriteFinance(collection)
       && (request.method == 'create' ? canReadLegacyOrder(request.resource.data) : canReadLegacyOrder(resource.data))
       && (request.method != 'update' || (request.resource.data.get('lojaId', null) == resource.data.get('lojaId', null)
@@ -1006,7 +1190,8 @@ match /{collection}/{document=**} {
     && collection != 'checkoutPayments'
     && collection != 'checkoutReceipts'
     && collection != 'checkoutNotificationAttempts'
-    && (collection != 'auditLogs' || ((request.method == 'delete' || !request.resource.data.keys().hasAny(['paymentSettingsStoreId'])) && (request.method == 'create' || !resource.data.keys().hasAny(['paymentSettingsStoreId']))))
+    && collection != 'customerAuthIdentities'
+    && collection != 'auditLogs'
     && collection != 'lojas'
     && collection != 'integrations'
     && collection != 'users'

@@ -579,7 +579,7 @@ test('store contacts are versioned, audited, and independent of orders and authe
   assert.equal((await request(operator,third,staffRow,payload(freshStaff,{nome:'Revogado'}))).status,403);
 
   const protectedRef=db.doc('clientes/both');
-  await protectedRef.update({cpf_cnpj:'04.252.011/0001-10',dataAniversario:'29/02/2000',
+  await protectedRef.update({cpf_cnpj:'04.252.011/0001-10',dataAniversario:'29/02/2000',telefone:'',phone:'62985550190',
     address:{logradouro:'Legado',numero:'10',complemento:'Fundos',cep:'74000000',bairro:'Centro',
       cidade:'Goiânia',uf:'GO',codigoMunicipio:5208707}});
   const globalBefore=(await protectedRef.get()).data();
@@ -593,6 +593,12 @@ test('store contacts are versioned, audited, and independent of orders and authe
   assert.equal(matrix.fields.cpf,'04252011000110');
   assert.equal(matrix.fields.codigoIbge,'5208707');
   assert.equal(matrix.fields.aniversario,'2000-02-29');
+  for (const [staff,storeId] of [['staffA','matriz'],['managerB','garavelo']]) {
+    const row=(await directory(staff,storeId)).clients.find(row=>row.id==='both');
+    assert.equal(row.telefone,'62985550190');
+    assert.equal(row.aniversario,'2000-02-29');
+    assert.equal(row.phone,undefined);
+  }
   assert.equal(matrix.fields.endereco,'Legado');
   assert.equal((await request('owner','__all__',general,{targetId:matrix.id,revision:matrix.revision,fields:{nome:'Sem seleção'}})).status,403);
   assert.equal((await request('ownerA','__all__',general,payload(garavelo,{nome:'Outra loja'}))).status,403);

@@ -23,7 +23,7 @@ const {createWhatsAppAdminFunctions} = require('./whatsapp-admin');
 const {createWhatsAppWebhook} = require('./whatsapp-webhook');
 const {quoteFreight, totalWithFreight, validateFreightCoordinates,
   loadStoreFreightConfig, orderFreightSnapshot, assertFreightClaims} = require('./freight-core');
-const {resolveFreightDistance} = require('./freight-distance');
+const {resolveFreightDistance, validateDeliveryDestination} = require('./freight-distance');
 const {createStoreResolver,mountStoreRoutes,assertFulfillment} = require('./store-config');
 const {createFiscalFunctions} = require('./fiscal');
 const {createCaixaFunctions} = require('./caixa');
@@ -52,6 +52,10 @@ Object.assign(exports, createWhatsAppAdminFunctions({db, onCall, HttpsError}));
 exports.whatsappWebhook = onRequest({region: 'southamerica-east1', timeoutSeconds: 60, maxInstances: 2},
     createWhatsAppWebhook({db, logger}));
 const auth = admin.auth();
+const {createProductImageUpload} = require('./product-image-upload');
+exports.uploadProductImage = onCall({region: 'us-central1', memory: '512MiB', concurrency: 2}, createProductImageUpload({
+  db, auth, HttpsError, getBucket: () => admin.storage().bucket(),
+}));
 const {createCustomerAccount} = require('./checkout-auth');
 const {ownsCustomer,customerOwnerUids}=require('./customer-ownership');
 const {isClientStaffProfile,claimedClientPatch}=require('./crm-client-edit');
@@ -78,6 +82,7 @@ const checkoutPayments = createPaymentService({db, admin});
 const {paymentPrefill}=require('./payment-prefill');
 const {RESERVATION_MS, shouldNotifyOrder} = require('./checkout-reservation');
 const {claimOnlineOrderNotification} = require('./checkout-notification');
+const {nativeToken,loadPaidAndroidRecipients,buildPaidAndroidMessage}=require('./paid-android-alert');
 exports.expireCheckoutReservations = onSchedule({schedule:'every 5 minutes', region:'southamerica-east1'}, async () => {
   const results = await checkoutPayments.expireDue();
   for (const result of results) if (result.error) logger.error('checkout_reservation_expiry_failed', {paymentId:result.id});
@@ -1659,7 +1664,6 @@ app.post("/clientes", async (req, res) => {
     const {data: newClient, purchaseCountIncrement, purchaseValueIncrement} = sanitizeClientPayload(incoming);
     const telefone = typeof newClient.telefone === 'string' ? newClient.telefone.trim() : '';
 
-    const existing = await findClientByNormalizedPhone(normalizePhoneNumber(telefone));
     const staffToken=await checkoutToken(req).catch(()=>null);
     const staff=staffToken && await isClientStaff(staffToken,lojaId);
     if (staff) {
@@ -1669,15 +1673,21 @@ app.post("/clientes", async (req, res) => {
     if(!staff) {
       const context=await checkoutIdentities.read(checkoutIdentityToken,lojaId);
       if(context.mode!==CHECKOUT_MODES.PHONE || context.revision!==checkoutIdentityRevision || context.legacyCustomerId ||
-        context.phoneHash!==hashForPrivacy(normalizePhoneNumber(telefone)) || existing ||
+        context.phoneHash!==hashForPrivacy(normalizePhoneNumber(telefone)) ||
         Object.keys(incoming).some(k=>!['nome','aniversario','telefone','enderecos','lojasVisitadas','numeroDeCompras','valorEmCompras','lojaId'].includes(k)) ||
         !Array.isArray(incoming.enderecos) || incoming.enderecos.length || purchaseCountIncrement || purchaseValueIncrement) {
         return res.status(403).json({message:'Confirme novamente a identificação. Endereços exigem verificação do telefone.'});
       }
     }
-    if(staff && existing)await staffCustomerDirectory.detail(staffToken.uid,lojaId,existing.id);
     const result=await customerRegistry.createOrGet({phone:telefone,data:{...newClient,lojasVisitadas:[lojaId],numeroDeCompras:0,valorEmCompras:0},
       staffRegistrationStore:staff?lojaId:null});
+    if (result.registrationReplay) {
+      // An existing operational registration acknowledges a retry without granting canonical access.
+      return res.status(200).json({id: result.customerId, relationshipPending: result.relationshipPending});
+    }
+    if (!staff && !result.created) {
+      return res.status(403).json({message:'Confirme novamente a identificação. Endereços exigem verificação do telefone.'});
+    }
     const targetRef=getClientsCollection().doc(result.customerId);
     if(staff && !result.created) await upsertClientDocument({targetRef,data:newClient,lojaId,crmStaffUid:staffToken.uid,purchaseCountIncrement,purchaseValueIncrement});
 
@@ -1750,7 +1760,14 @@ app.delete('/clientes/:id',async(req,res)=>{
 });
 
 
-const quoteOrderFreight = async (transaction, storeId, primaryData, payload, pickup, address) => {
+// Saved addresses are resolved in the authorized checkout context before choosing a destination.
+function checkoutFreightPoint(savedAddress, deliveryPoint) {
+  if (!savedAddress) return deliveryPoint;
+  if (savedAddress.lat == null || savedAddress.lng == null) return null;
+  return validateFreightCoordinates(savedAddress);
+}
+
+const quoteOrderFreight = async (transaction, storeId, primaryData, payload, pickup, address, point) => {
   try {
     await assertFulfillment({db,storeId,pickup,read:ref=>transaction.get(ref)});
     const config = pickup ? {} : await loadStoreFreightConfig({
@@ -1769,7 +1786,7 @@ const quoteOrderFreight = async (transaction, storeId, primaryData, payload, pic
     }
     if (!pickup && config.freteACombinar !== true) validateFreightCoordinates(config);
     const distanceKm = pickup || config.freteACombinar === true ? null : await resolveFreightDistance({
-      config, address,
+      config, address, point,
     });
     const quote = quoteFreight({
       config,
@@ -1786,110 +1803,75 @@ const quoteOrderFreight = async (transaction, storeId, primaryData, payload, pic
 };
 
 // Rota para criar um novo pedido
-app.post("/pedidos", async (req, res) => {
-  const lojaId = requireStoreId(req, res);
-  if (!lojaId) return;
-
-  const itens = Array.isArray(req.body?.itens) ? req.body.itens : [];
-  if (!itens.length) {
-    return res.status(400).json({ok: false, message: 'Adicione ao menos um item ao pedido.'});
+// The legacy public route translates its wire format to the same order policy.
+app.post("/pedidos", (req, res) => {
+  const input = req.body || {};
+  const cliente = input.cliente || {};
+  if (input.clienteEndereco != null && cliente.endereco != null && input.clienteEndereco !== cliente.endereco) {
+    return res.status(409).json({ok: false, code: 'FREIGHT_CHANGED', message: 'Confirme novamente o endereço de entrega.'});
   }
-
-  try {
-    const canonicalClientId=req.body?.clienteId?await customerRegistry.resolveId(String(req.body.clienteId)):null;
-    const orderId = await db.runTransaction(async (transaction) => {
-      const storeConfigSnap = await transaction.get(getStoreConfigDoc(lojaId));
-      const storeConfig = storeConfigSnap.exists ? (storeConfigSnap.data() || {}) : null;
-      assertStoreOpen(storeConfig);
-
-      const validatedItems = [];
-      let calculatedSubtotal = 0;
-
-      for (const item of itens) {
-        const produtoId = item?.produtoId || item?.id;
-        const quantity = Number(item?.quantity || item?.quantidade || 0);
-        if (!produtoId || !Number.isFinite(quantity) || quantity <= 0) {
-          throw createHttpError(400, 'Item de pedido inválido.');
-        }
-
-        const productRef = db.collection('lojas').doc(lojaId).collection('produtos').doc(String(produtoId));
-        const productSnap = await transaction.get(productRef);
-        if (!productSnap.exists) {
-          throw createHttpError(404, `Produto ${produtoId} não encontrado.`);
-        }
-
-        const productData = productSnap.data() || {};
-        const productStatus = productData.status || 'Ativo';
-        if (productData.ativo === false || productStatus !== 'Ativo') {
-          throw createHttpError(409, `Produto ${productData.nome || produtoId} não está disponível.`, 'PRODUCT_UNAVAILABLE');
-        }
-
-        if (typeof productData.estoque === 'number' && productData.estoque < quantity) {
-          throw createHttpError(409, `Estoque insuficiente para ${productData.nome || produtoId}.`, 'OUT_OF_STOCK');
-        }
-
-        const currentPrice = Number(productData.preco || 0);
-        if (!Number.isFinite(currentPrice) || currentPrice < 0) {
-          throw createHttpError(409, `Preço inválido para ${productData.nome || produtoId}.`, 'PRODUCT_PRICE_INVALID');
-        }
-
-        const clientPrice = Number(item?.preco || 0);
-        if (Number.isFinite(clientPrice) && Math.abs(clientPrice - currentPrice) > 0.009) {
-          throw createHttpError(
-            409,
-            `O preço de ${productData.nome || produtoId} mudou. Revise o pedido antes de salvar.`,
-            'PRICE_CHANGED',
-          );
-        }
-
-        calculatedSubtotal += currentPrice * quantity;
-        validatedItems.push({
-          produtoId: String(produtoId),
-          nome: productData.nome || item?.nome || '',
-          quantity,
-          preco: Number(currentPrice.toFixed(2)),
-        });
-      }
-
-      const subtotalFinal = Number(calculatedSubtotal.toFixed(2));
-      const descontoFinal = Math.min(Math.max(Number(req.body?.desconto || 0), 0), subtotalFinal);
-      const freight = await quoteOrderFreight(
-        transaction,
-        lojaId,
-        storeConfig,
-        req.body,
-        req.body?.clienteEndereco === 'Retirar na Loja',
-        req.body?.clienteEndereco,
-      );
-      const totalFinal = totalWithFreight(subtotalFinal - descontoFinal, freight);
-
-      const orderRef = db.collection("lojas").doc(lojaId).collection("pedidos").doc();
-      transaction.set(orderRef, {
-        ...req.body,
-        clienteId:canonicalClientId,
-        lojaId,
-        itens: validatedItems,
-        subtotal: subtotalFinal,
-        desconto: descontoFinal,
-        ...freight,
-        total: totalFinal,
-        createdAt: FieldValue.serverTimestamp(),
-      });
-
-      return orderRef.id;
-    });
-
-    res.status(201).json({id: orderId});
-  } catch (error) {
-    logger.error("Erro ao criar pedido:", error);
-    const statusCode = Number(error?.httpStatus) || 500;
-    const payload = {ok: false, message: error?.message || 'Erro ao criar pedido.'};
-    if (error?.code) payload.code = error.code;
-    res.status(statusCode).json(payload);
-  }
+  const itens = Array.isArray(input.itens) ? input.itens.map(item => ({
+    produtoId: item?.produtoId || item?.id,
+    nome: item?.nome,
+    quantity: item?.quantity ?? item?.quantidade,
+    preco: item?.preco,
+  })) : [];
+  req.body = {
+    lojaId: input.lojaId,
+    checkoutIdentityToken: input.checkoutIdentityToken,
+    idempotencyKey: input.idempotencyKey,
+    cliente: {
+      id: null,
+      nome: input.clienteNome ?? cliente.nome,
+      endereco: input.clienteEndereco ?? cliente.endereco ?? '',
+      telefone: input.telefone ?? cliente.telefone,
+    },
+    itens,
+    formaPagamento: input.formaPagamento,
+    pagamento: {
+      mode: input.pagamento?.mode,
+      forma: input.pagamento?.forma ?? input.formaPagamento,
+      formaPagamento: input.pagamento?.formaPagamento ?? input.formaPagamento,
+    },
+    subtotal: input.subtotal,
+    desconto: input.desconto,
+    cupom: input.cupom,
+    origem: input.origem,
+    delivery: input.delivery,
+    ...(input.deliveryPoint != null ? {deliveryPoint:input.deliveryPoint} : {}),
+    ...(input.valorFrete !== undefined ? {valorFrete: input.valorFrete} : {}),
+    ...(input.frete !== undefined ? {frete: input.frete} : {}),
+    distanciaFreteKm: input.distanciaFreteKm,
+    whatsappConsent: input.whatsappConsent,
+  };
+  return confirmCheckout(req, res, {legacyRoute: true});
 });
 
-app.post("/checkout/confirmar", async (req, res) => {
+app.post("/checkout/confirmar", (req, res) => confirmCheckout(req, res));
+app.post("/checkout/v2/confirmar", (req, res) =>
+  confirmCheckout(req, res, {requireAcceptedQuote: true}));
+
+function checkoutOrderResponse(id, order) {
+  return {
+    id,
+    subtotal: order.subtotal,
+    desconto: order.desconto,
+    total: order.total,
+    valorFrete: order.valorFrete,
+    tipoFrete: order.tipoFrete,
+    freteACombinar: order.freteACombinar,
+    frete: order.frete,
+    distanciaFreteKm: order.distanciaFreteKm,
+    freteConfiguracao: order.freteConfiguracao,
+    whatsappPhoneStatus: order.whatsappConfirmation?.phoneStatus,
+  };
+}
+
+function checkoutAttemptConflict(message = 'O pedido já foi enviado com outros dados. Consulte o pedido existente.') {
+  return Object.assign(paymentError(message,409),{code:'CHECKOUT_ATTEMPT_CONFLICT'});
+}
+
+async function confirmCheckout(req, res, {legacyRoute = false, requireAcceptedQuote = false} = {}) {
   const lojaId = requireStoreId(req, res);
   if (!lojaId) return;
 
@@ -1897,9 +1879,10 @@ app.post("/checkout/confirmar", async (req, res) => {
   const itens = Array.isArray(req.body?.itens) ? req.body.itens : [];
   const pagamento = req.body?.pagamento || {};
   const cupom = req.body?.cupom || null;
-  const subtotal = Number(req.body?.subtotal ?? 0);
+  const subtotalInput = req.body?.subtotal;
+  const subtotal = Number(subtotalInput ?? 0);
   const descontoInformado = Number(req.body?.desconto ?? 0);
-  const origem = typeof req.body?.origem === 'string' ? req.body.origem : 'Cardapio Online';
+  const origem = req.body?.origem === 'Plataforma' ? 'Plataforma' : 'Cardapio Online';
   const status = 'Pendente';
   const paymentMode = pagamento.mode;
   const explicitPaymentMode = paymentMode !== undefined;
@@ -1914,14 +1897,27 @@ app.post("/checkout/confirmar", async (req, res) => {
   }
 
   try {
+    const identityToken = req.body?.checkoutIdentityToken;
+    if (typeof identityToken !== 'string' || !identityToken) {
+      return res.status(403).json({ok: false, code: 'CHECKOUT_IDENTITY_REQUIRED',
+        message: 'Atualize o cardápio e selecione novamente como continuar.'});
+    }
+    let checkoutIdentity = await checkoutIdentities.read(identityToken, lojaId);
+    const guest = checkoutIdentity.mode === CHECKOUT_MODES.GUEST;
+    if (legacyRoute && !guest) {
+      throw paymentError('Use o checkout atual para pedidos identificados.',403);
+    }
+    if (guest && (online || [pagamento.forma, pagamento.formaPagamento, req.body.formaPagamento].some(
+      forma => typeof forma === 'string' && forma.trim().toLowerCase() === 'online',
+    ))) {
+      assertOnlinePaymentAccess(checkoutIdentity.mode);
+    }
     if (explicitPaymentMode && !['ONLINE_NOW', 'AGREED_LATER'].includes(paymentMode)) throw paymentError('Escolha de pagamento inválida.',400);
     if (explicitPaymentMode && pagamento.forma !== (online ? 'Online' : 'A combinar')) throw paymentError('Escolha de pagamento inconsistente.',400);
     const whatsappConfirmation = buildCheckoutWhatsApp({phone: cliente.telefone,
       consent: req.body?.whatsappConsent, serverTimestamp: () => FieldValue.serverTimestamp()});
-    let paymentConfig, paymentId, orderRef, fingerprint, buyerEmail, checkoutCustomerId;
+    let paymentConfig, paymentId, orderRef, attemptScope, paymentFingerprint, buyerEmail, checkoutCustomerId;
     let ownerUid=null;
-    const identityToken=req.body?.checkoutIdentityToken;
-    let checkoutIdentity=identityToken ? await checkoutIdentities.read(identityToken,lojaId) : {mode:CHECKOUT_MODES.GUEST};
     const checkoutIdentityRevision=checkoutIdentity.revision;
     // A stale ID token is not a checkout selection, including for offline orders.
     if(checkoutIdentity.mode===CHECKOUT_MODES.STRONG) {
@@ -1933,8 +1929,10 @@ app.post("/checkout/confirmar", async (req, res) => {
       cliente.id=checkoutIdentity.mode===CHECKOUT_MODES.PHONE?checkoutIdentity.legacyCustomerId:null;
       if(checkoutIdentity.mode===CHECKOUT_MODES.PHONE && checkoutIdentity.phoneHash && hashForPrivacy(normalizePhoneNumber(cliente.telefone))!==checkoutIdentity.phoneHash) throw paymentError('Identifique novamente o celular deste checkout.',403);
     }
-    const guest=checkoutIdentity.mode===CHECKOUT_MODES.GUEST;
-    if(online || explicitPaymentMode) {
+    if (guest && !legacyRoute && !explicitPaymentMode && (pagamento.forma ?? pagamento.formaPagamento) !== 'A combinar') {
+      throw paymentError('Escolha Combinar Pagamento para continuar como visitante.',403);
+    }
+    if(online || explicitPaymentMode || guest) {
       if(checkoutIdentity.mode===CHECKOUT_MODES.STRONG) {
       const token=await checkoutToken(req);ownerUid=token.uid;buyerEmail=token.email;
       checkoutIdentities.requireStrong(checkoutIdentity,ownerUid,cliente.id);
@@ -1949,7 +1947,6 @@ app.post("/checkout/confirmar", async (req, res) => {
       } else if(guest) {
         // A server-issued guest context authorizes only its own purchase. A
         // typed phone is contact data, never proof of Customer ownership.
-        if(!identityToken || !explicitPaymentMode) throw paymentError('Selecione novamente como continuar.',403);
         const phone=normalizeCustomerPhone(cliente.telefone).national;
         cliente.telefone=phone;
         cliente.nome=typeof cliente.nome==='string'?cliente.nome.trim():'';
@@ -1961,30 +1958,88 @@ app.post("/checkout/confirmar", async (req, res) => {
         checkoutCustomerId=await customerRegistry.resolveId(checkoutIdentity.legacyCustomerId);
         cliente.id=checkoutCustomerId;
       }
-      if(!/^[a-zA-Z0-9_-]{16,100}$/.test(req.body?.idempotencyKey || '')) throw paymentError('Identificador do pedido inválido.',400);
+    }
+    const recordsPaymentChoice = explicitPaymentMode || guest;
+    const recordedPaymentMode = guest ? 'AGREED_LATER' : paymentMode;
+    const legacySubtotalOmitted = legacyRoute && subtotalInput === undefined;
+    const matchesGuestSubtotal = (authoritativeSubtotal) => {
+      const authoritativeCents = Math.round(authoritativeSubtotal * 100);
+      if (!Number.isSafeInteger(authoritativeCents) || authoritativeCents <= 0) return false;
+      if (legacySubtotalOmitted) return true;
+      const validInput = typeof subtotalInput === 'number' ||
+        (typeof subtotalInput === 'string' && subtotalInput.trim() !== '');
+      return validInput && Math.round(subtotal * 100) === authoritativeCents;
+    };
+    const fingerprintForSubtotal = (orderSubtotal) => {
+      const {delivery,deliveryPoint}=req.body;
+      // The point is already signed by the historical fingerprint when it matches the delivery coordinates.
+      const extraPoint=deliveryPoint != null && (deliveryPoint.lat !== delivery?.lat || deliveryPoint.lng !== delivery?.lng);
+      const data = {cliente,itens,cupom,subtotal:orderSubtotal,delivery,descontoInformado,
+        ...(extraPoint ? {deliveryPoint} : {})};
+      if (recordsPaymentChoice) data.paymentMode = recordedPaymentMode;
+      return crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex');
+    };
+    if (online || recordsPaymentChoice) {
+      const key = req.body?.idempotencyKey;
+      if(typeof key !== 'string' || !/^[a-zA-Z0-9_-]{16,100}$/.test(key)) throw paymentError('Identificador do pedido inválido.',400);
       if(online) assertOnlinePaymentAccess(checkoutIdentity.mode);
       if(online) paymentConfig=await checkoutPayments.config(lojaId);
-      paymentId=crypto.createHash('sha256').update((ownerUid || (guest?'guest:':'phone:')+checkoutIdentities.ref(identityToken).id)+':'+lojaId+':'+req.body.idempotencyKey).digest('hex');
-      fingerprint=crypto.createHash('sha256').update(JSON.stringify({cliente,itens,cupom,subtotal,delivery:req.body.delivery,descontoInformado,...(explicitPaymentMode ? {paymentMode} : {})})).digest('hex');
+      attemptScope = ownerUid || (guest?'guest:':'phone:')+checkoutIdentities.ref(identityToken).id;
+      const orderKey = attemptScope+':'+lojaId+':'+key;
+      paymentId=crypto.createHash('sha256').update(orderKey).digest('hex');
+      if (!guest) paymentFingerprint = fingerprintForSubtotal(subtotal);
       orderRef=db.collection('lojas').doc(lojaId).collection('pedidos').doc(paymentId);
     }
+    // Checkout storage is server-only. Order edits can update the operational
+    // document without changing the original confirmation for this attempt.
+    const confirmationRef = orderRef && db.doc('checkoutPayments/_confirmations/orders/'+paymentId);
+    const confirmationScope = confirmationRef && hashForPrivacy(attemptScope);
     const orderId = await db.runTransaction(async (transaction) => {
+      let fingerprint = paymentFingerprint;
       if(identityToken) {
         checkoutIdentity=await checkoutIdentities.read(identityToken,lojaId,transaction);
         if(checkoutIdentity.revision!==checkoutIdentityRevision) throw paymentError('A identificação do checkout mudou. Selecione novamente como continuar.',403);
         if(checkoutIdentity.mode===CHECKOUT_MODES.STRONG) checkoutIdentities.requireStrong(checkoutIdentity,ownerUid,cliente.id);
-        else if((online || explicitPaymentMode) && (ownerUid || (guest
+        else if((online || recordsPaymentChoice) && (ownerUid || (guest
           ? checkoutIdentity.mode!==CHECKOUT_MODES.GUEST || checkoutIdentity.legacyCustomerId!=null || checkoutIdentity.customerId!=null || checkoutIdentity.ownerUid!=null
           : checkoutIdentity.mode!==CHECKOUT_MODES.PHONE || checkoutIdentity.legacyCustomerId!==checkoutCustomerId))) throw paymentError('A identificação do checkout mudou. Selecione novamente como continuar.',403);
         if(checkoutIdentity.mode===CHECKOUT_MODES.PHONE && checkoutIdentity.legacyCustomerId) cliente.id=await customerRegistry.resolveId(checkoutIdentity.legacyCustomerId,transaction);
       }
-      if(explicitPaymentMode) {
+      if (confirmationRef) {
+        const confirmation = (await transaction.get(confirmationRef)).data();
+        if (confirmation) {
+          const {response} = confirmation;
+          if (online || confirmation.schemaVersion !== 1 || confirmation.storeId !== lojaId ||
+              confirmation.scope !== confirmationScope || confirmation.identityMode !== checkoutIdentity.mode ||
+              response?.id !== paymentId || (guest && !matchesGuestSubtotal(response.subtotal)) ||
+              confirmation.fingerprint !== (guest ? fingerprintForSubtotal(response.subtotal) : fingerprint)) {
+            throw checkoutAttemptConflict();
+          }
+          assertFreightClaims(req.body,response,cliente.endereco==='Retirar na Loja');
+          return response;
+        }
+      }
+      if(recordsPaymentChoice) {
         const existing=await transaction.get(orderRef);
-        if(existing.exists && (existing.get('checkoutFingerprint')!==fingerprint || existing.get('ownerUid')!==ownerUid || existing.get('clienteId')!==checkoutCustomerId)) throw Object.assign(paymentError('O pedido já foi enviado com outros dados. Consulte o pedido existente.',409),{code:'CHECKOUT_ATTEMPT_CONFLICT'});
-        if(existing.exists && !online) {
+        if(existing.exists) {
           const saved=existing.data();
-          assertFreightClaims(req.body,saved,cliente.endereco==='Retirar na Loja');
-          return {id:existing.id,subtotal:saved.subtotal,desconto:saved.desconto,valorFrete:saved.valorFrete,total:saved.total,tipoFrete:saved.tipoFrete,freteACombinar:saved.freteACombinar,whatsappPhoneStatus:saved.whatsappConfirmation?.phoneStatus};
+          if (!online && !existing.createTime?.isEqual(existing.updateTime)) {
+            throw checkoutAttemptConflict('Já existe um pedido para esta tentativa. Consulte o pedido com a loja, pois a confirmação original não está disponível.');
+          }
+          // Older guest fingerprints used the requested subtotal, or zero on legacy omission.
+          const sameAttempt = guest
+            ? matchesGuestSubtotal(saved.subtotal) && (
+              saved.checkoutFingerprint === fingerprintForSubtotal(saved.subtotal) ||
+              saved.checkoutFingerprint === fingerprintForSubtotal(0) ||
+              (!legacySubtotalOmitted && saved.checkoutFingerprint === fingerprintForSubtotal(subtotal)))
+            : saved.checkoutFingerprint === fingerprint;
+          if (!sameAttempt || saved.ownerUid !== ownerUid || saved.clienteId !== checkoutCustomerId) {
+            throw checkoutAttemptConflict();
+          }
+          if (!online) {
+            assertFreightClaims(req.body,saved,cliente.endereco==='Retirar na Loja');
+            return checkoutOrderResponse(existing.id,saved);
+          }
         }
       }
       if(online) {
@@ -2000,22 +2055,38 @@ app.post("/checkout/confirmar", async (req, res) => {
           return prior.data().orderId;
         }
       }
+      const pause = process.env.DEV_CHECKOUT_PAUSE;
+      if (process.env.GCLOUD_PROJECT === 'crmdoceria-9959e' &&
+          (pause === 'all' || (pause === 'legacy' && !requireAcceptedQuote))) {
+        res.set('Cache-Control', 'no-store');
+        throw Object.assign(
+          paymentError(pause === 'legacy' ?
+            'Atualize o cardápio nesta mesma aba, confira os valores e confirme novamente.' :
+            'A confirmação está temporariamente pausada. Tente novamente nesta mesma aba.', 503),
+          {code: 'CHECKOUT_PAUSED'}
+        );
+      }
+
       const storeConfigRef = getStoreConfigDoc(lojaId);
       const storeConfigSnap = await transaction.get(storeConfigRef);
       const storeConfig = storeConfigSnap.exists ? (storeConfigSnap.data() || {}) : null;
       assertStoreOpen(storeConfig);
+      let savedAddress;
       if(req.body.checkoutAddressId) {
-        const savedAddress=await checkoutAddresses.resolve({token:identityToken,storeId:lojaId,
+        savedAddress=await checkoutAddresses.resolve({token:identityToken,storeId:lojaId,
           id:req.body.checkoutAddressId,revision:req.body.checkoutAddressRevision,transaction});
         cliente.endereco=savedAddress.enderecoCompleto;
       }
+      const pickup = cliente.endereco === 'Retirar na Loja';
+      let point = pickup ? null : checkoutFreightPoint(savedAddress, req.body.deliveryPoint);
+      if (!pickup && !savedAddress && req.body.deliveryPoint === undefined) {
+        const { delivery } = req.body;
+        if (delivery?.lat != null && delivery?.lng != null) point = { lat: delivery.lat, lng: delivery.lng };
+      }
+      const deliveryDestination = await validateDeliveryDestination({address: cliente.endereco, point});
       const freight = await quoteOrderFreight(
-        transaction,
-        lojaId,
-        storeConfig,
-        req.body,
-        cliente.endereco === 'Retirar na Loja',
-        cliente.endereco,
+        transaction, lojaId, storeConfig, req.body, pickup,
+        deliveryDestination?.address ?? cliente.endereco, deliveryDestination?.point,
       );
       const seenProducts=new Set();
       const stockUpdates = [];
@@ -2079,13 +2150,14 @@ app.post("/checkout/confirmar", async (req, res) => {
         throw createHttpError(400, 'Subtotal do pedido inválido.');
       }
 
-      if (Math.abs(subtotal - subtotalFinal) > 0.009) {
+      if (guest ? !matchesGuestSubtotal(subtotalFinal) : Math.abs(subtotal - subtotalFinal) > 0.009) {
         throw createHttpError(
           409,
           'O subtotal mudou porque produtos foram atualizados. Revise o carrinho antes de confirmar.',
           'CART_CHANGED',
         );
       }
+      if (guest) fingerprint = fingerprintForSubtotal(subtotalFinal);
 
       let cupomDocRef = null;
       let couponCode = '';
@@ -2147,6 +2219,30 @@ app.post("/checkout/confirmar", async (req, res) => {
         throw createHttpError(400, 'Totais do pedido inválidos.');
       }
 
+      if (requireAcceptedQuote) {
+        const quote = req.body?.acceptedQuote;
+        if (!['PICKUP', 'PRICED', 'AGREED_LATER'].includes(quote?.freightMode) ||
+            !Number.isSafeInteger(quote.freightCents) || quote.freightCents < 0 ||
+            !Number.isSafeInteger(quote.totalCents) || quote.totalCents < 0 ||
+            !Number.isSafeInteger(quote.subtotalCents) || quote.subtotalCents < 0 ||
+            !Number.isSafeInteger(quote.discountCents) || quote.discountCents < 0) {
+          throw paymentError('Confira o frete e o total antes de confirmar o pedido.', 400);
+        }
+        const pickup = cliente.endereco === 'Retirar na Loja';
+        const freightMode = pickup ? 'PICKUP' :
+          freight.freteACombinar ? 'AGREED_LATER' : 'PRICED';
+        if (typeof freight.freteACombinar !== 'boolean' || quote.freightMode !== freightMode ||
+            quote.freightCents !== Math.round(totalWithFreight(0, freight) * 100) ||
+            quote.totalCents !== Math.round(total * 100) ||
+            quote.subtotalCents !== Math.round(subtotalFinal * 100) ||
+            quote.discountCents !== Math.round(descontoFinal * 100)) {
+          throw Object.assign(
+            paymentError('O frete ou o total mudou. Confira os valores e confirme novamente.', 409),
+            {code: 'CHECKOUT_QUOTE_CHANGED'}
+          );
+        }
+      }
+
       let clienteRef = null;
       let clienteSnap = null;
       if (cliente?.id) {
@@ -2175,16 +2271,17 @@ app.post("/checkout/confirmar", async (req, res) => {
         });
       }
       if(explicitPaymentMode && checkoutIdentity.mode===CHECKOUT_MODES.STRONG && clienteSnap?.exists)grantCustomerRelationship({db,tx:transaction,storeId:lojaId,customerId:clienteRef.id,source:'STRONG_CHECKOUT',evidenceRef:orderRef.path});
-      transaction.set(orderRef, {
+      const order = {
         lojaId,
-        checkoutIdentity:{mode:checkoutIdentity.mode,...(checkoutIdentity.mode===CHECKOUT_MODES.PHONE && checkoutIdentity.legacyCustomerId ? {legacyClientId:checkoutIdentity.legacyCustomerId} : {})},
+        checkoutIdentity:{mode:checkoutIdentity.mode,...(checkoutIdentity.mode===CHECKOUT_MODES.PHONE && checkoutIdentity.legacyCustomerId ? {legacyClientId:checkoutIdentity.legacyCustomerId} : {}),
+          ...(deliveryDestination ? {deliveryDestination} : {})},
         clienteId: cliente.id || null,
         clienteNome: cliente.nome,
-        clienteEndereco: cliente.endereco || '',
+        clienteEndereco: deliveryDestination?.address ?? (cliente.endereco || ''),
         telefone: cliente.telefone,
         whatsappConfirmation,
-        formaPagamento: explicitPaymentMode ? (online ? 'Online' : 'A combinar') : pagamento.forma || pagamento.formaPagamento || '',
-        ...(explicitPaymentMode ? {paymentMode,paymentMethod:null,...(!online ? {paymentStatus:'PENDING'} : {}),ownerUid,checkoutFingerprint:fingerprint} : {}),
+        formaPagamento: guest ? 'A combinar' : explicitPaymentMode ? (online ? 'Online' : 'A combinar') : pagamento.forma || pagamento.formaPagamento || '',
+        ...(recordsPaymentChoice ? {paymentMode:recordedPaymentMode,paymentMethod:null,...(!online ? {paymentStatus:'PENDING'} : {}),ownerUid,checkoutFingerprint:fingerprint} : {}),
         itens: validatedItems,
         subtotal: subtotalFinal,
         desconto: descontoFinal,
@@ -2195,7 +2292,19 @@ app.post("/checkout/confirmar", async (req, res) => {
         ...(online ? {order_status:'PENDING',payment_status:'PENDING',paymentId,ownerUid} : {}),
         origem,
         createdAt: FieldValue.serverTimestamp(),
-      });
+      };
+      transaction.set(orderRef, order);
+      const response = checkoutOrderResponse(orderRef.id, order);
+      if (confirmationRef && !online) {
+        transaction.create(confirmationRef, {
+          schemaVersion: 1,
+          storeId: lojaId,
+          scope: confirmationScope,
+          identityMode: checkoutIdentity.mode,
+          fingerprint,
+          response,
+        });
+      }
 
       for (const stockUpdate of stockUpdates) {
         transaction.update(stockUpdate.ref, {estoque: stockUpdate.newStock});
@@ -2212,14 +2321,14 @@ app.post("/checkout/confirmar", async (req, res) => {
         }
       }
 
-      return {id: orderRef.id, subtotal: subtotalFinal, desconto: descontoFinal, ...freight, total,
-        whatsappPhoneStatus: whatsappConfirmation.phoneStatus};
+      return response;
     });
 
     if(online) {
       res.set('Cache-Control','no-store');
       return res.status(200).json({ok:true,...await checkoutPayments.start(paymentId,ownerUid,{token:identityToken,revision:checkoutIdentity.revision}),paymentReturnToken:returnToken(identityToken,paymentId),whatsappPhoneStatus:whatsappConfirmation.phoneStatus});
     }
+    if (legacyRoute) return res.status(201).json({id: orderId.id});
     return res.status(200).json({ok: true, ...orderId});
   } catch (error) {
     if(!['CUSTOMER_PHONE_INVALID','GUEST_PIX_ONLY_UNAVAILABLE'].includes(error?.code))logger.error('Erro ao confirmar checkout:', error);
@@ -2231,7 +2340,7 @@ app.post("/checkout/confirmar", async (req, res) => {
     if (error?.code) payload.code = error.code;
     return res.status(statusCode).json(payload);
   }
-});
+}
 
 // Rota para calcular frete
 app.post("/frete/calcular", async (req, res) => {
@@ -2244,11 +2353,21 @@ app.post("/frete/calcular", async (req, res) => {
             revision:req.body.checkoutAddressRevision,
         }) : null;
         const freteConfig = await loadStoreFreightConfig({db, storeId: lojaId});
+        const address = savedAddress?.enderecoCompleto || req.body.clienteEndereco;
+        const point = checkoutFreightPoint(savedAddress, req.body.deliveryPoint);
+        // The map step may request a preliminary quote before the address form is complete.
+        const validatePoint = point != null && (savedAddress || Object.hasOwn(req.body, 'clienteEndereco'));
+        if (validatePoint && !savedAddress) await checkoutIdentities.read(req.body.checkoutIdentityToken, lojaId);
+        const destination = validatePoint ? await validateDeliveryDestination({address, point}) : null;
         if (freteConfig.freteACombinar === true) {
             return res.status(200).json({...quoteFreight({config: freteConfig}), distanciaKm: null});
         }
-        if (savedAddress || Object.prototype.hasOwnProperty.call(req.body, 'clienteEndereco')) {
-            const distanciaKm = await resolveFreightDistance({config: freteConfig, address: savedAddress?.enderecoCompleto || req.body.clienteEndereco});
+        if (savedAddress || req.body.deliveryPoint != null || Object.prototype.hasOwnProperty.call(req.body, 'clienteEndereco')) {
+            const distanciaKm = await resolveFreightDistance({
+                config: freteConfig,
+                address: destination?.address ?? address,
+                point: destination?.point ?? point,
+            });
             return res.status(200).json({...quoteFreight({config: freteConfig, distanceKm: distanciaKm}), distanciaKm});
         }
         const {lat: lojaLat, lng: lojaLng} = validateFreightCoordinates(freteConfig);
@@ -2892,7 +3011,7 @@ exports.registerEmployeePoint = onCall({timeoutSeconds: 60}, async (request) => 
 });
 
 // Exporta o app Express como uma Cloud Function HTTP
-exports.api = onRequest({secrets: ["GOOGLE_MAPS_SERVER_API_KEY"]}, app);
+exports.api = onRequest(app);
 
 // Existing callable name retained; all store writes now enforce strict OWNER.
 exports.createStore = onCall(request => storeManagement.write({...request,data:{...request.data,action:'CREATE'}}));
@@ -4062,6 +4181,7 @@ exports.notifyNewOrder = onDocumentWritten({
     }
 
     let notificationAttemptRef;
+    let paidDeliveryNeedsReview = false;
     try {
         const orderId = String(
             event.params?.pedidoId || "",
@@ -4136,8 +4256,7 @@ exports.notifyNewOrder = onDocumentWritten({
          * de loja continuam sendo aceitos para não
          * quebrar o CRM/web existente.
          */
-        const storeTokenEntries =
-            tokenEntries.filter((entry) => {
+        const allowsStoreEntry = (entry) => {
                 const tokenData =
                     entry.data || {};
 
@@ -4183,21 +4302,71 @@ exports.notifyNewOrder = onDocumentWritten({
                     directStoreId === lojaId ||
                     storeIds.includes(lojaId)
                 );
-            });
+            };
+        const storeTokenEntries = tokenEntries.filter(allowsStoreEntry);
 
-        if (storeTokenEntries.length === 0) {
+        const paidOnline = Boolean(orderData.paymentId);
+        const nativeAliases = new Set(paidOnline ? tokensSnapshot.docs.map(nativeToken).filter(Boolean) : []);
+        let paidAndroid = [];
+        let orderRevisionRef;
+        let paidRuntime;
+        let terminalPendingCount;
+        if (paidOnline) {
+          try {
+            paidAndroid = await loadPaidAndroidRecipients({db, tokenDocs: tokensSnapshot.docs, storeId: lojaId});
+            if (paidAndroid.length) {
+                const storeRef = db.collection('lojas').doc(lojaId);
+                const [store, info, config] = await Promise.all([
+                    storeRef.get(),
+                    storeRef.collection('info').doc('dados').get(),
+                    storeRef.collection('configuracoes').doc('config').get(),
+                ]);
+                const configData = config.data() || {};
+                if (!store.exists) throw new Error('Loja do alerta pago não encontrada.');
+                const scheduled = Object.values(configData.schedule || {}).some(day => day?.enabled === true);
+                const forced = ['force_open','force_closed'].includes(configData.manualOverride?.mode);
+                paidRuntime = {
+                    storeOpen: !scheduled && !forced ? true : getStoreAvailability(configData) === 'OPEN',
+                    storeName: store.data().nome || store.data().nomeFantasia ||
+                        info.data()?.nome || info.data()?.nomeFantasia || lojaId,
+                };
+                orderRevisionRef = storeRef.collection('configuracoesInternas').doc('orderTerminal');
+                terminalPendingCount = storeRef.collection('pedidos').where('status', '==', 'Pendente').count();
+            }
+          } catch (error) {
+            paidAndroid = [];
+            orderRevisionRef = terminalPendingCount = undefined;
+            paidDeliveryNeedsReview = true;
+            logger.warn('Falha ao preparar destinatários Android do pedido pago.', {code:error.code || 'UNKNOWN'});
+          }
+        }
+
+        const paidWebEntries = paidOnline ? storeTokenEntries.filter(entry =>
+            entry.data.registrationSource !== 'android_order_terminal' && !nativeAliases.has(entry.token) &&
+            String(entry.data?.platform || '').toLowerCase() !== 'android') : [];
+        if ((paidOnline ? paidWebEntries.length + paidAndroid.length : storeTokenEntries.length) === 0) {
             logger.info(
                 `Nenhum dispositivo cadastrado para a loja ${lojaId}.`,
             );
             return;
         }
 
-        if (orderData.paymentId) {
-            const claimed = await claimOnlineOrderNotification({
-                db, admin, orderRef: event.data.after.ref,
-                paymentId: orderData.paymentId,
-            });
+        let terminalUnderClaim;
+        if (paidOnline) {
+            const claimArgs = {db, admin, orderRef: event.data.after.ref, paymentId: orderData.paymentId};
+            let claimed;
+            try {
+                claimed = await claimOnlineOrderNotification({...claimArgs, orderRevisionRef, terminalPendingCount});
+            } catch (error) {
+                if (!orderRevisionRef || !paidWebEntries.length) throw error;
+                // The same claim key refuses a second delivery if the first transaction committed.
+                paidAndroid = [];
+                paidDeliveryNeedsReview = true;
+                logger.warn('Contagem do terminal indisponível; somente canal web será avaliado.', {code:error.code || 'UNKNOWN'});
+                claimed = await claimOnlineOrderNotification(claimArgs);
+            }
             if (!claimed) return;
+            terminalUnderClaim = claimed === true ? undefined : claimed;
             notificationAttemptRef = db.collection('checkoutNotificationAttempts').doc(orderData.paymentId);
         }
 
@@ -4210,7 +4379,7 @@ exports.notifyNewOrder = onDocumentWritten({
          * para que o FirebaseMessagingService
          * execute mesmo com o app em segundo plano.
          */
-        const androidTokens =
+        const androidTokens = paidOnline ? [] :
             storeTokenEntries
                 .filter((entry) =>
                     String(
@@ -4223,8 +4392,8 @@ exports.notifyNewOrder = onDocumentWritten({
          * Tokens web e tokens antigos continuam
          * usando o formato já existente.
          */
-        const legacyTokens =
-            storeTokenEntries
+        let legacyTokens =
+            (paidOnline ? paidWebEntries : storeTokenEntries)
                 .filter((entry) =>
                     String(
                         entry.data?.platform || "",
@@ -4288,6 +4457,30 @@ exports.notifyNewOrder = onDocumentWritten({
          * que cria a notificação usando o canal
          * sonoro "new_orders".
          */
+        if (paidAndroid.length) {
+          try {
+            const currentTokens = (await db.collection('notificationTokens').get()).docs;
+            const latestRecipients = await loadPaidAndroidRecipients({db, tokenDocs: currentTokens, storeId: lojaId});
+            const originallyAuthorized = paidAndroid.length;
+            paidAndroid = latestRecipients.filter(current => paidAndroid.some(previous =>
+                previous.token === current.token && previous.uid === current.uid &&
+                previous.sessionId === current.sessionId && previous.contextRevision === current.contextRevision));
+            if (paidAndroid.length !== originallyAuthorized) paidDeliveryNeedsReview = true;
+            // The checkout claim prevents automatic replay of any ambiguous FCM delivery.
+            for (let offset = 0; offset < paidAndroid.length; offset += 100) {
+                const messages = paidAndroid.slice(offset, offset + 100).map(recipient =>
+                    buildPaidAndroidMessage({recipient, eventId: orderData.paymentId, order: orderData,
+                        orderId, storeId: lojaId, ...terminalUnderClaim, ...paidRuntime}));
+                const delivery = await admin.messaging().sendEach(messages);
+                if (delivery.failureCount || delivery.responses.length !== messages.length) {
+                    paidDeliveryNeedsReview = true;
+                }
+            }
+          } catch (error) {
+            paidDeliveryNeedsReview = true;
+            logger.warn('Entrega Android do alerta pago requer revisão.', {code:error.code || 'UNKNOWN'});
+          }
+        }
         if (androidTokens.length > 0) {
             const androidMessage = {
                 tokens: androidTokens,
@@ -4324,6 +4517,26 @@ exports.notifyNewOrder = onDocumentWritten({
          * Mantém o formato que já estava
          * sendo utilizado no sistema atual.
          */
+        if (paidOnline && legacyTokens.length) {
+          try {
+            const fresh = (await db.collection('notificationTokens').get()).docs;
+            const nativeAliasesNow = new Set(fresh.map(nativeToken).filter(Boolean));
+            const webNow = new Map(fresh.map(snapshot => [snapshot.id, snapshot.data() || {}]));
+            const wanted = new Map(paidWebEntries.map(entry => [entry.token, entry.data]));
+            legacyTokens = [...new Set(legacyTokens)].filter(token => {
+              const data = webNow.get(token);
+              const before = wanted.get(token);
+              return data && before && data.uid === before.uid && !nativeAliasesNow.has(token) &&
+                  data.registrationSource !== 'android_order_terminal' &&
+                  String(data.platform || '').toLowerCase() !== 'android' && allowsStoreEntry({token,data});
+            });
+            if (legacyTokens.length !== wanted.size) paidDeliveryNeedsReview = true;
+          } catch (error) {
+            legacyTokens = [];
+            paidDeliveryNeedsReview = true;
+            logger.warn('Revalidação de destinatários web do alerta pago falhou.', {code:error.code || 'UNKNOWN'});
+          }
+        }
         if (legacyTokens.length > 0) {
             const legacyMessage = {
                 tokens: legacyTokens,
@@ -4415,6 +4628,9 @@ exports.notifyNewOrder = onDocumentWritten({
                 legacyResponse,
                 legacyTokens,
             );
+            if (paidOnline && (legacyResponse.failureCount || legacyResponse.responses.length !== legacyTokens.length)) {
+                paidDeliveryNeedsReview = true;
+            }
 
             logger.info(
                 `Push legado enviado. Sucesso: ` +
@@ -4454,7 +4670,7 @@ exports.notifyNewOrder = onDocumentWritten({
             `Legados: ${legacyTokens.length}.`,
         );
         if (notificationAttemptRef) await notificationAttemptRef.update({
-            state: 'SENT', completedAt: FieldValue.serverTimestamp(),
+            state: paidDeliveryNeedsReview ? 'REVIEW' : 'SENT', completedAt: FieldValue.serverTimestamp(),
         });
     } catch (error) {
         if (notificationAttemptRef) await notificationAttemptRef.update({

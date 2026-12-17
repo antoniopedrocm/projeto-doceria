@@ -11,6 +11,7 @@ const validId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,150}$/.test(id
 const hash = id => createHash('sha256').update(id).digest('hex');
 const fail = (message, status=403) => {throw Object.assign(new Error(message), {httpStatus:status});};
 const profileFields = ['nome','email','telefone','cpf','documento','endereco','cep','bairro','cidade','uf','codigoIbge','aniversario','status','address','enderecos','criadoEm'];
+const contactProjection = ['phone','dataAniversario','birthDate'];
 const identityFields = ['canonicalStatus','canonicalCustomerId','identityRegistryVersion','legacyCustomerIds','authOwnerUid','authOwnerUids','lojasVisitadas','lojaId','lojaAtual','normalizedPhone','phone_number'];
 const orderFields = ['clienteId','customerId','clientId','checkoutIdentity.mode','checkoutIdentity.legacyClientId','lojaId','storeId','status','order_status','paymentMode','formaPagamento','payment_status','paymentStatus','statusPagamento','paymentId','ownerUid','requiresReview','total','createdAt','dataPedido','data'];
 const MAX_DOCUMENTS = 10000, BATCH_SIZE = 400, CACHE_MS = 5000;
@@ -137,7 +138,9 @@ function buildCustomerDirectory({customers, aliases=[], orders, storeIds, genera
   for (const record of customers) {
     if (operational ? (!validId(record.id) || record.data.canonicalStatus==='ALIAS') : canonical(record.id)!==record.id) continue;
     const profile=Object.fromEntries(profileFields.filter(k => Object.hasOwn(record.data,k)).map(k => [k,record.data[k]]));
-    if (!profile.telefone) profile.telefone=record.data.normalizedPhone || record.data.phone_number || '';
+    const {telefone,aniversario}=legacyOperationalFields(record.data);
+    profile.telefone=telefone;
+    profile.aniversario=aniversario;
     const registered=[...new Set([...(Array.isArray(record.data.lojasVisitadas)?record.data.lojasVisitadas:[]), record.data.lojaId,record.data.lojaAtual].filter(id=>stores.has(id)))];
     if(!general&&!trusted.has(record.id))continue;
     clients.set(record.id,{...profile,nome:typeof profile.nome==='string' && profile.nome.trim()?profile.nome:'Cliente sem nome',id:record.id,lojasVisitadas:general?registered:[...(trusted.get(record.id)||[])]});
@@ -147,6 +150,7 @@ function buildCustomerDirectory({customers, aliases=[], orders, storeIds, genera
   const historical = new Map(), staffRegistered = new Set();
   const contactTargets = new Map();
   const savedContacts = new Map(operationalProfiles.map(row => [row.id, row.data]));
+  const registrationContacts = new Map();
 
   function addContactTarget(directoryId, storeId, references, name, date = null) {
     if (!operational || !validId(storeId) || storeId === '__all__') return;
@@ -169,7 +173,8 @@ function buildCustomerDirectory({customers, aliases=[], orders, storeIds, genera
     const data = savedContacts.get(id);
     const saved = data?.storeId === storeId && data.customerId === customerId &&
       Number.isSafeInteger(data.version) && data.version > 0 ? data : null;
-    const base = trusted.get(customerId)?.has(storeId) ? legacyOperationalFields(records.get(customerId)) : {};
+    const base = trusted.get(customerId)?.has(storeId) ? legacyOperationalFields(records.get(customerId)) :
+      registrationContacts.get(id) || {};
     const fields = {...base, nome: base.nome || (typeof name === 'string' && name.trim().slice(0,150)) || 'Cliente histórico',
       ...operationalFields(saved?.fields)};
     const version = saved?.version || 0;
@@ -197,6 +202,8 @@ function buildCustomerDirectory({customers, aliases=[], orders, storeIds, genera
     if (!operational || !stores.has(storeId) || !validId(customerId) || row.id !== key(storeId,customerId)) continue;
     const id = operationalReference(customerId,storeId);
     if (!id) continue;
+    const {telefone,aniversario}=operationalFields(row.data.fields);
+    registrationContacts.set(row.id,{...(telefone ? {telefone} : {}),...(aniversario ? {aniversario} : {})});
     staffRegistered.add(id);
     addContactTarget(id,storeId,[customerId],nome,getOrderCreatedAt({createdAt}));
     if (!clients.has(id) || historical.has(id)) addOperationalRow(id,storeId,row.path,nome,getOrderCreatedAt({createdAt}));
@@ -296,13 +303,14 @@ function buildCustomerDirectory({customers, aliases=[], orders, storeIds, genera
       if (targets?.size === 1) {
         const target = targets.values().next().value;
         // A contact override changes only the directory display, not the canonical profile.
-        const data = savedContacts.get(target.id);
-        if (data) {
+        if (savedContacts.has(target.id)) {
           const publicFields = {...contactData(target).fields};
           // Operational fiscal fields belong to the authorized contact detail.
           delete publicFields.cpf;
           delete publicFields.codigoIbge;
           Object.assign(entry, publicFields);
+        } else if (row) {
+          Object.assign(entry, registrationContacts.get(target.id));
         }
       }
     }
@@ -395,11 +403,11 @@ function createStaffCustomerDirectory({db,authorize,resolveCustomerId=async id=>
     const nestedStores=scope.nestedStores ?? scope.stores;
     const trustedRelationships=[],registrations=[],operationalProfiles=[];
     for(const store of storeIds) trustedRelationships.push(...await readScoped(db.collection(ROOT).where('storeId','==',store)));
-    if (operational) for (const store of storeIds) registrations.push(...await readScoped(db.collection(REGISTRATIONS).where('storeId','==',store).select('storeId','customerId','nome','createdAt')));
+    if (operational) for (const store of storeIds) registrations.push(...await readScoped(db.collection(REGISTRATIONS).where('storeId','==',store).select('storeId','customerId','nome','fields','createdAt')));
     if (operational) for (const store of storeIds) operationalProfiles.push(...await readScoped(
       db.collection(OPERATIONAL_PROFILES).where('storeId','==',store).select('storeId','customerId','fields','version')));
     let customers=[];
-    const customerProjection = [...profileFields, ...identityFields, ...(operational && historyId ? LEGACY_CONTACT_FIELDS : [])];
+    const customerProjection = [...new Set([...profileFields, ...identityFields, ...contactProjection, ...(operational && historyId ? LEGACY_CONTACT_FIELDS : [])])];
     if(general)customers=await readScoped(db.collection('clientes').select(...customerProjection));
     else {
       const ids=[...new Set(trustedRelationships.filter(row=>storeIds.includes(row.data.storeId)&&row.id===key(row.data.storeId,row.data.customerId)&&activeRelationship(row.data,row.data.storeId,row.data.customerId)).map(row=>row.data.customerId))];
