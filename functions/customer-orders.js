@@ -57,7 +57,7 @@ function historicalAddress(value) {
     ['street','number','neighborhood','complement','complemento','cep'].map(k=>text(value[k],160)).filter(Boolean).join(', ');
 }
 function paymentMethod(value) {
-  const methods=['Pix','Pix online','Cartão','Cartão online','Cartão de Crédito','Cartão de Débito','Dinheiro','Boleto','Online','InfinitePay'];
+  const methods=['Pix','Pix online','Cartão','Cartão online','Cartão de Crédito','Cartão de Débito','Dinheiro','Boleto','Online','InfinitePay','Mercado Pago'];
   return methods.find(method=>method.toLocaleLowerCase('pt-BR')===text(value,80).toLocaleLowerCase('pt-BR')) || '';
 }
 function serializeOrder(snapshot, storeName='') {
@@ -81,6 +81,9 @@ function serializeOrder(snapshot, storeName='') {
     storeName:legacy?'Histórico — loja não informada':text(d.lojaNome || d.storeName || storeName || storeId,160),
     createdAt:getOrderCreatedAt(d),
     status:text(d.order_status || d.status,80), payment_status:text(d.payment_status,80) || null,
+    ...(d.paymentProvider==='mercadopago' && d.paymentId===snapshot.id && !legacy ? {
+      paymentProvider:'mercadopago',providerPaymentStatus:text(d.providerPaymentStatus,40) || null,
+    } : {}),
     requiresReview:d.requiresReview===true, formaPagamento:paymentMethod(d.formaPagamento || d.pagamento?.forma),
     modalidade:pickup?'retirada':address || d.tipoFrete==='calculado' || d.freteACombinar===true ? 'entrega' : null,
     endereco:pickup?'':address,freteACombinar:d.freteACombinar===true,

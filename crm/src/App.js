@@ -17,6 +17,7 @@ import {createCapabilityResolver} from './customer/userCapabilities';
 import {logoutCanonicalSession} from './customer/customerRuntime';
 import ApplicationGate from './customer/ApplicationGate';
 import InfinitePaySettings from './payments/InfinitePaySettings';
+import OnlinePaymentProvider from './payments/OnlinePaymentProvider';
 import { calculateOrderTotal } from './utils/orderFreight';
 import PointWorkScheduleFields from './meuEspaco/PointWorkScheduleFields';
 import { sanitizeEmployeeWorkSchedule, getPointScheduleDayInfo,
@@ -2880,7 +2881,7 @@ const Financeiro = ({ data, addItem, updateItem, deleteItem, setConfirmDelete, s
                             {tab === 'pagar' && 'Despesas'}
                             {tab === 'receber' && 'Contas a Receber'}
                             {tab === 'fluxo' && 'Fluxo de Caixa'}
-                            {tab === 'conciliacao' && 'Conciliação InfinitePay'}
+                            {tab === 'conciliacao' && 'Conciliação de pagamentos'}
                         </button>
                     ))}
                 </div>
@@ -11576,7 +11577,10 @@ const effectiveStoreName = useMemo(() => {
             {activeTab==='gerenciar-lojas'&&<StoreManagementSettings user={user} Modal={Modal} Button={Button} Input={Input}
               onSelectStore={onSelectStore} allowAllOption={user?.role===ROLE_OWNER} allKey={STORE_ALL_KEY} currentStoreId={selectedStoreId}
               onSaved={onStoresSaved} onConfigure={id=>{onSelectStore(id);setActiveTab('frete');}}/>}
-            {activeTab === 'pagamentos' && <InfinitePaySettings key={effectiveStoreId || 'none'} functions={functions} storeId={effectiveStoreId} />}
+            {activeTab === 'pagamentos' && <div className="space-y-4">
+              <OnlinePaymentProvider key={'provider-'+(effectiveStoreId || 'none')} functions={functions} storeId={effectiveStoreId} />
+              <InfinitePaySettings key={effectiveStoreId || 'none'} functions={functions} storeId={effectiveStoreId} />
+            </div>}
             {activeTab === 'users' && (
 
             <div>

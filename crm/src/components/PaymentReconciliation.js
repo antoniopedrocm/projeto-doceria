@@ -15,6 +15,7 @@ export default function PaymentReconciliation({storeId,request=financialRequest}
   const [paymentId,setPaymentId]=useState(''),[payment,setPayment]=useState(null),[operation,setOperation]=useState('REFUND_EXPECTED');
   const [transaction,setTransaction]=useState(''),[slug,setSlug]=useState(''),[reference,setReference]=useState(''),[confirmed,setConfirmed]=useState(false);
   const [refundScope,setRefundScope]=useState('');
+  const [provider,setProvider]=useState('infinitepay');
   const [dismissal,setDismissal]=useState(null),[reason,setReason]=useState('');
   const generation=useRef(0),flight=useRef(false),requestId=useRef(null);
   const scoped=storeId && storeId!=='__all__';
@@ -22,7 +23,7 @@ export default function PaymentReconciliation({storeId,request=financialRequest}
     const current=generation.current,value=await request(storeId,'list',next?{cursor:next}:{});
     if(current===generation.current){setEvents(old=>next?[...old,...value.events]:value.events);setCursor(value.nextCursor);}
   },[storeId,request]);
-  useEffect(()=>{const lifecycle=generation;lifecycle.current++;setPayment(null);setEvents([]);setCursor(null);setMessage('');
+  useEffect(()=>{const lifecycle=generation;lifecycle.current++;setPayment(null);setEvents([]);setCursor(null);setMessage('');setProvider('infinitepay');setPaymentId('');
     if(scoped)load().catch(e=>setMessage(e.message));
     return()=>{lifecycle.current++;};
   },[scoped,load]);
@@ -30,9 +31,10 @@ export default function PaymentReconciliation({storeId,request=financialRequest}
     if(flight.current)return;flight.current=true;setBusy(true);setMessage('');const current=generation.current;
     try{await action(current);}catch(e){if(current===generation.current)setMessage(e.message);}finally{flight.current=false;setBusy(false);}
   };
-  const choose=async id=>{
+  const choose=async (id, selectedProvider='infinitepay')=>{
+    setProvider(selectedProvider);
     setPaymentId(id);setPayment(null);setConfirmed(false);setRefundScope('');setReference('');requestId.current=null;
-    await run(async current=>{const value=await request(storeId,'payment',{paymentId:id});if(current!==generation.current)return;
+    await run(async current=>{const value=await request(storeId,selectedProvider==='mercadopago'?'mercadopago':'payment',{paymentId:id});if(current!==generation.current)return;
       setPayment(value.payment);setOperation(value.payment.payment_status==='PENDING'?'CANCEL_EXPECTED':'REFUND_EXPECTED');setTransaction(value.payment.transactionNsu || '');setSlug(value.payment.slug || '');});
   };
   if(!scoped)return <p className="p-6 bg-white rounded-xl border">Selecione uma loja para consultar a conciliação financeira.</p>;
@@ -49,8 +51,19 @@ export default function PaymentReconciliation({storeId,request=financialRequest}
       </div>
     </article>)}</div>
     {cursor && <button type="button" className={button} disabled={busy} onClick={()=>run(()=>load(cursor))}>Mais notificações</button>}
-    <form className="flex flex-wrap items-end gap-3 border-t pt-5" onSubmit={e=>{e.preventDefault();void choose(paymentId);}}><label className="flex-1 min-w-0 text-sm font-medium">Identificador do pagamento / order_nsu<input className="block w-full border rounded-lg p-3 mt-2" value={paymentId} onChange={e=>setPaymentId(e.target.value)} pattern="[a-f0-9]{64}" required/></label><button className={button} disabled={busy}>Consultar pagamento</button></form>
-    {payment && <form className="space-y-4 rounded-xl border border-amber-200 bg-amber-50 p-4" onSubmit={e=>{e.preventDefault();if(!confirmed || (operation==='REFUND_EXPECTED' && refundScope!=='FULL'))return;
+    <form className="flex flex-wrap items-end gap-3 border-t pt-5" onSubmit={e=>{e.preventDefault();void choose(paymentId,provider);}}><label className="flex-1 min-w-0 text-sm font-medium">Identificador do pagamento / order_nsu<input className="block w-full border rounded-lg p-3 mt-2" value={paymentId} onChange={e=>setPaymentId(e.target.value)} pattern="[a-f0-9]{64}" required/></label>
+      <label className="text-sm font-medium">Provedor<select className="block border rounded-lg p-3 mt-2" value={provider} disabled={busy}
+        onChange={event=>{setProvider(event.target.value);setPayment(null);}}>
+        <option value="infinitepay">InfinitePay</option><option value="mercadopago">Mercado Pago</option>
+      </select></label><button className={button} disabled={busy}>Consultar pagamento</button></form>
+    {payment?.paymentProvider==='mercadopago' && <section className="rounded-xl border p-4 space-y-2" aria-label="Conciliação Mercado Pago">
+      <h3 className="font-semibold">Mercado Pago</h3>
+      <p>Estado financeiro: {payment.providerPaymentStatus || payment.payment_status}</p>
+      {payment.providerOrderId && <p className="break-all">Order Mercado Pago: {payment.providerOrderId}</p>}
+      {payment.providerPaymentId && <p>Pagamento: {payment.providerPaymentId}</p>}
+      {payment.requiresReview && <p role="status">Pagamento em conferência{payment.reviewReason?' · '+payment.reviewReason:''}</p>}
+    </section>}
+    {payment && payment.paymentProvider!=='mercadopago' && <form className="space-y-4 rounded-xl border border-amber-200 bg-amber-50 p-4" onSubmit={e=>{e.preventDefault();if(!confirmed || (operation==='REFUND_EXPECTED' && refundScope!=='FULL'))return;
       void run(async current=>{if(!requestId.current)requestId.current=crypto.randomUUID();await request(storeId,'register',{paymentId:payment.paymentId,type:operation,transactionNsu:transaction,slug,executionConfirmed:confirmed,executionReference:reference,requestId:requestId.current,...(operation==='REFUND_EXPECTED'?{refundScope}:{})});if(current!==generation.current)return;
         setPayment(null);setConfirmed(false);await load();setMessage('Execução externa registrada. Confira a notificação correspondente para conciliar. Nenhuma operação foi enviada à InfinitePay.');});}}>
       <h3 className="font-semibold">Registrar operação já realizada na InfinitePay</h3><p className="text-sm">Estado atual: {payment.payment_status}. Valor: {new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}).format(payment.amount/100)}.</p>

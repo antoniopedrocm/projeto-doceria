@@ -72,7 +72,10 @@ const addressVerification=createAddressVerification({db,identities:checkoutIdent
 const {createLegacyCustomerSession,mountLegacyCustomerSession}=require('./legacy-customer-session');
 const legacyCustomerSession=createLegacyCustomerSession({db,verification:addressVerification});
 const customerPhoneClaim=createCustomerPhoneClaim({db,accounts:customerAccounts,provider:addressProvider});
-const {returnToken,returnAuthorization}=require('./payment-return-auth');
+const {returnToken,returnAuthorization,canReadPayment}=require('./payment-return-auth');
+const {INFINITEPAY,MERCADOPAGO,createOnlinePaymentSettings}=require('./online-payment-settings');
+const {DEV_PROJECT:MP_DEV_PROJECT,supportedStore:mercadoPagoStore}=require('./mercadopago-credentials');
+const {assertAccess:assertMercadoPagoAccess}=require('./mercadopago-payments');
 const {createPaymentService, cents, paymentError} = require('./checkout-payment');
 const checkoutPayments = createPaymentService({db, admin});
 const {paymentPrefill}=require('./payment-prefill');
@@ -81,6 +84,11 @@ const {claimOnlineOrderNotification} = require('./checkout-notification');
 exports.expireCheckoutReservations = onSchedule({schedule:'every 5 minutes', region:'southamerica-east1'}, async () => {
   const results = await checkoutPayments.expireDue();
   for (const result of results) if (result.error) logger.error('checkout_reservation_expiry_failed', {paymentId:result.id});
+});
+exports.reconcileMercadoPagoPayments = onSchedule({schedule:'every 2 minutes',region:'us-central1',
+  maxInstances:1,timeoutSeconds:120},async()=>{
+  const result=await checkoutPayments.mercadoPago.reconcileDue();
+  if(result.failed) logger.warn('mercadopago_reconciliation_incomplete',result);
 });
 async function checkoutToken(req) {
   const token = String(req.headers.authorization || '').match(/^Bearer (.+)$/)?.[1];
@@ -550,6 +558,9 @@ const {createPaymentSettings,assertFinancialPermissionGrant}=require('./payment-
 const paymentSettings=createPaymentSettings({db,admin,normalizeRole,extractStoreIds});
 exports.paymentSettingsGet=onCall({region:'us-central1'},paymentSettings.get);
 exports.paymentSettingsSave=onCall({region:'us-central1'},paymentSettings.save);
+const onlinePaymentSettings=createOnlinePaymentSettings({db,admin,authorization:paymentSettings,mercadoPago:checkoutPayments.mercadoPago});
+exports.onlinePaymentProviderGet=onCall({region:'us-central1'},onlinePaymentSettings.get);
+exports.onlinePaymentProviderSave=onCall({region:'us-central1'},onlinePaymentSettings.save);
 const {createInfinitePaySecretStore}=require('./infinitepay-secret-store');
 const {createPaymentCredentials}=require('./payment-credentials');
 const paymentCredentials=createPaymentCredentials({db,HttpsError,projectId:db.projectId,authorizeRequest:paymentSettings.authorizeCredential,authorizeTransaction:paymentSettings.authorizeTransaction,secretStore:createInfinitePaySecretStore({projectId:db.projectId})});
@@ -1338,14 +1349,22 @@ app.post('/checkout/identity',async(req,res)=>{
     return res.json(await checkoutIdentities.select({token:req.body?.checkoutIdentityToken,storeId,mode,uid,customerId}));
   } catch(e) {return res.status(e.httpStatus || (e.code==='permission-denied'?429:403)).json({code:e.code || 'CHECKOUT_IDENTITY_REQUIRED',message:e.code==='permission-denied'?'Muitas tentativas. Aguarde alguns minutos antes de tentar novamente.':'Para pagar online, entre com Google ou e-mail.'});}
 });
-app.get('/checkout/config', async (req,res) => {
-  const store=String(req.query.lojaId || '');
-  if(!/^[\w-]+$/.test(store)) return res.status(400).json({enabled:false});
-  try {await checkoutPayments.config(store);return res.json({enabled:true});} catch {return res.json({enabled:false});}
-});
 app.post('/checkout/webhook', async(req,res)=>{
   try {return res.json(await checkoutPayments.reconcile(req.body));}
   catch(e){return res.status(e.httpStatus || 500).json({ok:false});}
+});
+app.post('/checkout/mercadopago/webhook/:storeId',async(req,res)=>{
+  try {
+    await checkoutPayments.mercadoPago.webhook({
+      ...req.params,id:req.query['data.id'],topic:req.query.type,body:req.body,
+      signature:req.get('x-signature'),requestId:req.get('x-request-id'),
+    });
+    return res.status(200).json({ok:true});
+  } catch(error) {
+    const status=error.httpStatus || 503;
+    if(status>=500) logger.warn('mercadopago_webhook_unavailable',{reason:error.httpStatus?error.code:'INTERNAL_ERROR'});
+    return res.status(status).json({ok:false});
+  }
 });
 app.post('/staff/payment-reconciliation/:method',async(req,res)=>{
   res.set('Cache-Control','no-store');
@@ -1357,6 +1376,7 @@ app.post('/staff/payment-reconciliation/:method',async(req,res)=>{
     if(method==='list')return res.json(await checkoutPayments.financialEvents.list(storeId,req.body?.cursor));
     if(method==='payment')return res.json(await checkoutPayments.financialEvents.lookup(storeId,req.body?.paymentId));
     await assertNoPreviewMutation(db,token.uid);
+    if(method==='mercadopago')return res.json({payment:await checkoutPayments.mercadoPago.reconcileOrder(req.body?.paymentId,storeId)});
     if(method==='register')return res.json(await checkoutPayments.financialEvents.register(req.body,{uid:token.uid,role:profile.role}));
     if(method==='reconcile')return res.json(await checkoutPayments.financialEvents.reconcileEvent(storeId,req.body?.eventId));
     if(method==='dismiss')return res.json(await checkoutPayments.financialEvents.dismiss(storeId,req.body?.eventId,req.body?.reason,{uid:token.uid,role:profile.role}));
@@ -1369,7 +1389,14 @@ app.post('/checkout/payment-status', async(req,res)=>{
     const user=req.headers.authorization ? await checkoutToken(req) : null;
     const paymentId=String(req.body?.paymentId || '');
     const credential=req.body?.paymentReturnToken;
-    await checkoutPayments.status(paymentId,user?.uid,credential);
+    const status=await checkoutPayments.status(paymentId,user?.uid,credential);
+    if(status.paymentProvider===MERCADOPAGO) {
+      try {await checkoutPayments.mercadoPago.reconcileOrder(paymentId,status.storeId);}
+      catch(error) {
+        if(error.httpStatus!==409 && error.httpStatus!==404) logger.warn('mercadopago_return_check_unavailable',{reason:error.httpStatus?error.code:'INTERNAL_ERROR'});
+      }
+      return res.json(await checkoutPayments.status(paymentId,user?.uid,credential));
+    }
     if(req.body.transaction_nsu && (req.body.slug || req.body.invoice_slug)) {
       try {await checkoutPayments.reconcile({order_nsu:paymentId,transaction_nsu:req.body.transaction_nsu,slug:req.body.slug || req.body.invoice_slug});} catch(e) {if(e.httpStatus!==409) throw e;}
     }
@@ -1750,9 +1777,9 @@ app.delete('/clientes/:id',async(req,res)=>{
 });
 
 
-const quoteOrderFreight = async (transaction, storeId, primaryData, payload, pickup, address) => {
+const quoteOrderFreight = async (transaction, storeId, primaryData, payload, pickup, address, online = false) => {
   try {
-    await assertFulfillment({db,storeId,pickup,read:ref=>transaction.get(ref)});
+    await assertFulfillment({db,storeId,pickup,online,read:ref=>transaction.get(ref)});
     const config = pickup ? {} : await loadStoreFreightConfig({
       db, storeId, primaryData, read: (ref) => transaction.get(ref),
     });
@@ -1918,7 +1945,7 @@ app.post("/checkout/confirmar", async (req, res) => {
     if (explicitPaymentMode && pagamento.forma !== (online ? 'Online' : 'A combinar')) throw paymentError('Escolha de pagamento inconsistente.',400);
     const whatsappConfirmation = buildCheckoutWhatsApp({phone: cliente.telefone,
       consent: req.body?.whatsappConsent, serverTimestamp: () => FieldValue.serverTimestamp()});
-    let paymentConfig, paymentId, orderRef, fingerprint, buyerEmail, checkoutCustomerId;
+    let paymentId, orderRef, fingerprint, buyerEmail, checkoutCustomerId;
     let ownerUid=null;
     const identityToken=req.body?.checkoutIdentityToken;
     let checkoutIdentity=identityToken ? await checkoutIdentities.read(identityToken,lojaId) : {mode:CHECKOUT_MODES.GUEST};
@@ -1963,12 +1990,13 @@ app.post("/checkout/confirmar", async (req, res) => {
       }
       if(!/^[a-zA-Z0-9_-]{16,100}$/.test(req.body?.idempotencyKey || '')) throw paymentError('Identificador do pedido inválido.',400);
       if(online) assertOnlinePaymentAccess(checkoutIdentity.mode);
-      if(online) paymentConfig=await checkoutPayments.config(lojaId);
       paymentId=crypto.createHash('sha256').update((ownerUid || (guest?'guest:':'phone:')+checkoutIdentities.ref(identityToken).id)+':'+lojaId+':'+req.body.idempotencyKey).digest('hex');
       fingerprint=crypto.createHash('sha256').update(JSON.stringify({cliente,itens,cupom,subtotal,delivery:req.body.delivery,descontoInformado,...(explicitPaymentMode ? {paymentMode} : {})})).digest('hex');
       orderRef=db.collection('lojas').doc(lojaId).collection('pedidos').doc(paymentId);
     }
     const orderId = await db.runTransaction(async (transaction) => {
+      let paymentConfig;
+      let intentRef;
       if(identityToken) {
         checkoutIdentity=await checkoutIdentities.read(identityToken,lojaId,transaction);
         if(checkoutIdentity.revision!==checkoutIdentityRevision) throw paymentError('A identificação do checkout mudou. Selecione novamente como continuar.',403);
@@ -1997,7 +2025,33 @@ app.post("/checkout/confirmar", async (req, res) => {
           if(prior.data().ownerUid!==ownerUid || prior.data().storeId!==lojaId || savedOrder.data().clienteId!==checkoutCustomerId) throw paymentError('Pedido não autorizado.',403);
           transaction.update(prior.ref,{checkoutIdentity:{mode:checkoutIdentity.mode,contextPath:checkoutIdentities.ref(identityToken).path,revision:checkoutIdentity.revision,customerId:checkoutCustomerId},
             ...(!prior.get('returnAuthorization')?{returnAuthorization:returnAuthorization(identityToken,paymentId)}:{})});
-          return prior.data().orderId;
+          return {id:prior.get('orderId')};
+        }
+        if(ownerUid && db.projectId===MP_DEV_PROJECT && mercadoPagoStore(lojaId)) {
+          // An identical pending Mercado Pago purchase opened in another tab should
+          // keep the original purchase, even after the store switches providers.
+          const intent=crypto.createHash('sha256').update(JSON.stringify([lojaId,ownerUid,fingerprint])).digest('hex');
+          intentRef=db.doc('checkoutPayments/_mercadopago/intents/'+intent);
+          const existingIntent=await transaction.get(intentRef);
+          const previousId=existingIntent.get('paymentId');
+          if(typeof previousId==='string' && /^[a-f0-9]{64}$/.test(previousId)) {
+            const previous=await transaction.get(db.collection('checkoutPayments').doc(previousId));
+            const p=previous.data();
+            const recentPaid=p?.payment_status==='PAID' && p.paidAt?.toMillis()>Date.now()-120000;
+            const pending=p?.payment_status==='PENDING' && p.expiresAt?.toMillis()>Date.now();
+            const review=p?.requiresReview===true || p?.linkState==='RECONCILIATION_REQUIRED';
+            if(p?.paymentProvider===MERCADOPAGO && p.storeId===lojaId && p.ownerUid===ownerUid && p.fingerprint===fingerprint &&
+                (pending || recentPaid || review)) {
+              const existingOrder=await transaction.get(getStoreRef(lojaId).collection('pedidos').doc(previousId));
+              if(!existingOrder.exists || existingOrder.get('paymentId')!==previousId || existingOrder.get('clienteId')!==checkoutCustomerId) {
+                throw paymentError('Pedido não autorizado.',403);
+              }
+              assertFreightClaims(req.body,existingOrder.data(),cliente.endereco==='Retirar na Loja');
+              transaction.update(previous.ref,{checkoutIdentity:{mode:checkoutIdentity.mode,contextPath:checkoutIdentities.ref(identityToken).path,
+                revision:checkoutIdentity.revision,customerId:checkoutCustomerId}});
+              return {id:previousId};
+            }
+          }
         }
       }
       const storeConfigRef = getStoreConfigDoc(lojaId);
@@ -2016,7 +2070,16 @@ app.post("/checkout/confirmar", async (req, res) => {
         req.body,
         cliente.endereco === 'Retirar na Loja',
         cliente.endereco,
+        online,
       );
+      if(online) {
+        try {paymentConfig=await checkoutPayments.config(lojaId,ref=>transaction.get(ref));}
+        catch(error) {
+          if(!error.httpStatus || error.code) throw error;
+          throw createHttpError(error.httpStatus,error.message,'PAYMENT_UNAVAILABLE');
+        }
+        if(paymentConfig.paymentProvider===MERCADOPAGO) assertMercadoPagoAccess(checkoutIdentity.mode);
+      }
       const seenProducts=new Set();
       const stockUpdates = [];
       const validatedItems = [];
@@ -2161,6 +2224,7 @@ app.post("/checkout/confirmar", async (req, res) => {
       if (couponCode && customerCoupons?.reserved.includes(couponCode)) throw paymentError('Este cupom está reservado em outro pedido.');
       if (!orderRef) orderRef = db.collection('lojas').doc(lojaId).collection('pedidos').doc();
       if(online) {
+        if(intentRef && paymentConfig.paymentProvider===MERCADOPAGO) transaction.set(intentRef,{paymentId});
         transaction.set(db.collection('checkoutPayments').doc(paymentId),{
           orderId:orderRef.id,orderPath:orderRef.path,storeId:lojaId,ownerUid,fingerprint,
           checkoutIdentity:{mode:checkoutIdentity.mode,contextPath:checkoutIdentities.ref(identityToken).path,revision:checkoutIdentity.revision,customerId:checkoutCustomerId},
@@ -2170,7 +2234,7 @@ app.post("/checkout/confirmar", async (req, res) => {
           reservation:{state:'HELD',stock:stockUpdates.map(s=>({path:s.ref.path,quantity:s.quantity})),
             couponPath:cupomDocRef?.path || null,couponCode,
             customerPath:cupomDocRef && clienteSnap?.exists ? clienteRef.path : null},
-          ...paymentPrefill(paymentConfig,guest ? {nome:cliente.nome,telefone:cliente.telefone} : checkoutIdentity.mode===CHECKOUT_MODES.STRONG ? clienteSnap.data() : {nome:cliente.nome,telefone:clienteSnap.data().telefone,normalizedPhone:clienteSnap.data().normalizedPhone},req.body.delivery,buyerEmail),
+          ...(paymentConfig.paymentProvider===INFINITEPAY ? paymentPrefill(paymentConfig,guest ? {nome:cliente.nome,telefone:cliente.telefone} : checkoutIdentity.mode===CHECKOUT_MODES.STRONG ? clienteSnap.data() : {nome:cliente.nome,telefone:clienteSnap.data().telefone,normalizedPhone:clienteSnap.data().normalizedPhone},req.body.delivery,buyerEmail) : {}),
           createdAt:FieldValue.serverTimestamp()
         });
       }
@@ -2192,7 +2256,8 @@ app.post("/checkout/confirmar", async (req, res) => {
         total,
         cupom: cupomDocRef ? {codigo: couponCode, valorDesconto: descontoFinal} : null,
         status: online ? 'Aguardando pagamento' : status,
-        ...(online ? {order_status:'PENDING',payment_status:'PENDING',paymentId,ownerUid} : {}),
+        ...(online ? {order_status:'PENDING',payment_status:'PENDING',paymentId,ownerUid,paymentProvider:paymentConfig.paymentProvider,
+          ...(paymentConfig.paymentProvider===MERCADOPAGO?{paymentEnvironment:'test'}:{})} : {}),
         origem,
         createdAt: FieldValue.serverTimestamp(),
       });
@@ -2217,12 +2282,17 @@ app.post("/checkout/confirmar", async (req, res) => {
     });
 
     if(online) {
+      const id=orderId.id;
       res.set('Cache-Control','no-store');
-      return res.status(200).json({ok:true,...await checkoutPayments.start(paymentId,ownerUid,{token:identityToken,revision:checkoutIdentity.revision}),paymentReturnToken:returnToken(identityToken,paymentId),whatsappPhoneStatus:whatsappConfirmation.phoneStatus});
+      const payment=await checkoutPayments.start(id,ownerUid,{token:identityToken,revision:checkoutIdentity.revision});
+      const token=returnToken(identityToken,id);
+      const canReturn=id===paymentId || canReadPayment((await db.collection('checkoutPayments').doc(id).get()).data(),null,token);
+      return res.status(200).json({ok:true,...payment,...(canReturn?{paymentReturnToken:token}:{}),whatsappPhoneStatus:whatsappConfirmation.phoneStatus});
     }
     return res.status(200).json({ok: true, ...orderId});
   } catch (error) {
-    if(!['CUSTOMER_PHONE_INVALID','GUEST_PIX_ONLY_UNAVAILABLE'].includes(error?.code))logger.error('Erro ao confirmar checkout:', error);
+    if(error?.code?.startsWith?.('MP_')) logger.warn('mercadopago_checkout_unavailable',{reason:error.code});
+    else if(!['CUSTOMER_PHONE_INVALID','GUEST_PIX_ONLY_UNAVAILABLE'].includes(error?.code))logger.error('Erro ao confirmar checkout:', error);
     const statusCode = Number(error?.httpStatus) || 500;
     const payload = {
       ok: false,

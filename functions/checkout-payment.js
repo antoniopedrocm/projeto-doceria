@@ -10,6 +10,8 @@ const {createPaymentVerification}=require('./payment-verification');
 const {assertOnlinePaymentAccess}=require('./checkout-payment-access');
 const {card1xSnapshot}=require('./card-1x-fee-policy');
 const {createCardFeeCredentials}=require('./card-1x-fee-credentials');
+const {createMercadoPagoPayments,assertAccess:assertMercadoPagoAccess,isOrdersPayment,hasCheckoutLink}=require('./mercadopago-payments');
+const {INFINITEPAY,MERCADOPAGO,selectionRef,activeProvider,canUseInfinitePay}=require('./online-payment-settings');
 function paymentError(message, httpStatus = 409) {return Object.assign(new Error(message), {httpStatus});}
 const cents = value => {const n = Math.round(Number(value)*100);if (!Number.isSafeInteger(n) || n <= 0) throw paymentError('Valor de pagamento inválido.',400);return n;};
 function assertPaid(result, expectedAmount) {
@@ -60,14 +62,18 @@ class InfinitePayProvider {
   check(payload) {return this.post('payment_check',payload);}
 }
 function createPaymentService({db, admin, provider = new InfinitePayProvider(), now = Date.now,resolveCardFeeCredentials=createCardFeeCredentials({projectId:db.projectId}),
+  mercadoPago=createMercadoPagoPayments({db,admin,now}),
   auditSignal = entry => logger.warn('Checkout payment signal held', entry)}) {
   const payments = db.collection('checkoutPayments');
   const timestamp = () => FieldValue.serverTimestamp();
   const checkProvider=createPaymentVerification({db,provider,now});
   let events;
   const getFinancialEvents=()=>events || (events=createFinancialEvents({db,admin,provider:{check:checkProvider},now,orderIdentity,verifyApproval:input=>reconcile(input)}));
-  async function config(store) {
-    const snap = await db.doc(`lojas/${store}/configuracoesInternas/infinitepay`).get();
+  async function config(store, read = ref => ref.get()) {
+    const selected = activeProvider((await read(selectionRef(db,store))).data());
+    if (selected === MERCADOPAGO) return mercadoPago.config(store,read);
+    if (selected !== INFINITEPAY) throw paymentError('Provedor online indisponível.',503);
+    const snap = await read(db.doc(`lojas/${store}/configuracoesInternas/infinitepay`));
     const c = snap.data();
     if (c?.enabled !== true || !/^[a-zA-Z0-9_-]{2,80}$/.test(c.handle || '')) throw paymentError('Pagamento online ainda não habilitado nesta loja.',503);
     const redirect = new URL(c.redirectUrl);
@@ -75,7 +81,7 @@ function createPaymentService({db, admin, provider = new InfinitePayProvider(), 
     if (redirect.protocol !== 'https:' || webhook.protocol !== 'https:') throw paymentError('Configuração de pagamento inválida.',503);
     let card1xFeePolicySnapshot;
     try{card1xFeePolicySnapshot=card1xSnapshot(c,store,db.projectId);}catch{throw paymentError('A política de taxas desta loja exige configuração segura e compatível com o parcelamento vigente.',503);}
-    return {handle:c.handle,redirectUrl:redirect.href,webhookUrl:webhook.href,sendCustomerData:c.sendCustomerData!==false,sendDeliveryAddress:c.sendDeliveryAddress!==false,
+    return {paymentProvider:INFINITEPAY,handle:c.handle,redirectUrl:redirect.href,webhookUrl:webhook.href,sendCustomerData:c.sendCustomerData!==false,sendDeliveryAddress:c.sendDeliveryAddress!==false,
       ...(card1xFeePolicySnapshot?{card1xFeePolicySnapshot}:{})};
   }
   async function start(paymentId, ownerUid, checkoutProof=null) {
@@ -101,7 +107,13 @@ function createPaymentService({db, admin, provider = new InfinitePayProvider(), 
       } else if(!ownerUid) {
         throw paymentError('Pedido não encontrado.',404);
       }
+      if(p.paymentProvider===MERCADOPAGO) {
+        if (!isOrdersPayment(p)) throw paymentError('Pedido Mercado Pago histórico em conferência.',409);
+        assertMercadoPagoAccess(p.checkoutIdentity?.mode);
+        if (p.expiresAt.toMillis() <= now() && p.payment_status !== 'PAID') throw paymentError('A reserva deste pedido expirou.',409);
+      } else if (!canUseInfinitePay(p)) throw paymentError('Provedor do pedido indisponível.',409);
       if(p.requiresReview || (p.payment_status !== 'PENDING' && p.payment_status !== 'PAID')) throw paymentError('Pedido aguardando conciliação. Consulte a loja antes de pagar.');
+      if(p.paymentProvider===MERCADOPAGO) return {...p,checkoutUrl:hasCheckoutLink(p)?p.checkoutUrl:null};
       if(p.checkoutUrl || p.payment_status === 'PAID') return p;
       assertOnlinePaymentAccess(p.checkoutIdentity?.mode);
       if(p.linkState) throw paymentError('Pedido aguardando conciliação. Não refaça a compra; consulte a loja.');
@@ -111,7 +123,13 @@ function createPaymentService({db, admin, provider = new InfinitePayProvider(), 
       tx.update(ref,{linkState:'CREATING',webhookMode:'EVENTS',webhookEvents,updatedAt:timestamp()});
       return {...p,webhookEvents};
     });
-    if(payment.checkoutUrl || payment.payment_status === 'PAID') return {id:payment.orderId, payment_status:payment.payment_status,checkoutUrl:payment.checkoutUrl || null,paymentId};
+    if(payment.checkoutUrl || payment.payment_status === 'PAID') {
+      const mercadoPagoOrder=payment.paymentProvider===MERCADOPAGO;
+      return {id:payment.orderId,payment_status:payment.payment_status,paymentId,
+        checkoutUrl:mercadoPagoOrder && payment.payment_status==='PAID'?null:payment.checkoutUrl || null,
+        ...(mercadoPagoOrder?{paymentProvider:MERCADOPAGO}:{})};
+    }
+    if(payment.paymentProvider===MERCADOPAGO) return mercadoPago.start(paymentId);
     let providerCalled=false;
     try {
       const fee=payment.card1xFeePolicySnapshot?await resolveCardFeeCredentials(payment.card1xFeePolicySnapshot,{storeId:payment.storeId,handle:payment.handle}):null;
@@ -150,7 +168,7 @@ function createPaymentService({db, admin, provider = new InfinitePayProvider(), 
     }
     const {orderNsu:id,transactionNsu,slug}=signal.references;
     const ref=payments.doc(id);const snap=await ref.get();const payment=snap.data();
-    if(!payment) throw paymentError('Pedido não encontrado.',404);
+    if(!canUseInfinitePay(payment)) throw paymentError('Pedido não encontrado.',404);
     const identity=orderIdentity(payment);
     const receiptRef=db.collection('checkoutReceipts').doc(crypto.createHash('sha256').update(`${payment.handle}:${transactionNsu}`).digest('hex'));
     const priorReceipt=await receiptRef.get();
@@ -168,7 +186,7 @@ function createPaymentService({db, admin, provider = new InfinitePayProvider(), 
     return db.runTransaction(async tx=>{
         const [latest,receipt,order]=await Promise.all([tx.get(ref),tx.get(receiptRef),tx.get(orderRef)]);
         const current=latest.data();
-        if(!current || current.handle!==payment.handle || current.amount!==payment.amount || current.orderPath!==payment.orderPath ||
+        if(!canUseInfinitePay(current) || current.handle!==payment.handle || current.amount!==payment.amount || current.orderPath!==payment.orderPath ||
           current.storeId!==payment.storeId || current.orderId!==payment.orderId || current.ownerUid!==payment.ownerUid) throw paymentError('Pedido requer conciliação manual.');
         if(receipt.exists && receipt.data().paymentId!==id) throw paymentError('Transação já associada a outro pedido.');
         if(receipt.exists) return {ok:true,payment_status:current.payment_status,requiresReview:!!current.requiresReview};
@@ -214,9 +232,12 @@ function createPaymentService({db, admin, provider = new InfinitePayProvider(), 
     if(!p || !canReadPayment(p,uid,returnToken,now())) throw paymentError('Pedido não encontrado ou acesso expirado.',404);
     await expire(id);
     p=(await payments.doc(id).get()).data();
-    const requiresReview=!!p.requiresReview || p.linkState==='RECONCILIATION_REQUIRED';
+    const isMercadoPago=p.paymentProvider===MERCADOPAGO;
+    const requiresReview=!!p.requiresReview || p.linkState==='RECONCILIATION_REQUIRED' || (isMercadoPago&&!isOrdersPayment(p));
     return {id:p.orderId,storeId:orderIdentity(p).storeId,payment_status:p.payment_status,
-      checkoutUrl:uid && p.ownerUid===uid && p.payment_status==='PENDING' && !requiresReview ? p.checkoutUrl || null : null,requiresReview};
+      checkoutUrl:uid && p.ownerUid===uid && p.payment_status==='PENDING' && !requiresReview &&
+        (!isMercadoPago || hasCheckoutLink(p)) ? p.checkoutUrl || null : null,requiresReview,
+      ...(p.paymentProvider===MERCADOPAGO?{paymentProvider:MERCADOPAGO,providerPaymentStatus:p.providerPaymentStatus || null}:{})};
   }
   async function expire(id) {
     return db.runTransaction(async tx => {
@@ -260,6 +281,6 @@ function createPaymentService({db, admin, provider = new InfinitePayProvider(), 
       if(next==='CANCELLED') tx.update(paymentRef,{requiresReview:true,reviewReason:'PAID_ORDER_CANCELLED'});
     });
   }
-  return {config,start,reconcile,status,expire,expireDue,syncOrderStatus,get financialEvents(){return getFinancialEvents();}};
+  return {config,start,reconcile,status,expire,expireDue,syncOrderStatus,mercadoPago,get financialEvents(){return getFinancialEvents();}};
 }
 module.exports={InfinitePayProvider,createPaymentService,assertPaid,cents,paymentError,validateCheckoutUrl};

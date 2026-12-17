@@ -1,7 +1,14 @@
 const money=value=>value!==null && value!==undefined && value!=='' && Number.isFinite(Number(value)) ? Number(value).toLocaleString('pt-BR',{style:'currency',currency:'BRL'}) : 'Não informado';
 const date=value=>value && Number.isFinite(new Date(value).getTime()) ? new Date(value).toLocaleString('pt-BR') : 'Data não informada';
 export const orderStatus=order=>({PENDING:order.payment_status==='PENDING'?'Aguardando pagamento':'Pendente',CONFIRMED:'Confirmado',PREPARING:'Em Produção',READY:'Pronto para Entrega',DELIVERED:'Entregue',CANCELLED:'Cancelado'})[order.status] || order.status || 'Não informado';
-export const paymentStatus=order=>order.requiresReview ? 'Em revisão' : ({PENDING:'Aguardando pagamento',PAID:'Pago',FAILED:'Falhou',EXPIRED:'Expirado',REFUNDED:'Estornado'})[order.payment_status] || order.payment_status || 'Não informado';
+export const paymentStatus=order=>{
+  if(order.paymentProvider==='mercadopago' && order.payment_status!=='EXPIRED') {
+    const labels={REJECTED:'Não aprovado',IN_PROCESS:'Em processamento',CANCELLED:'Tentativa cancelada',
+      PARTIALLY_REFUNDED:'Reembolso parcial',REFUNDED:'Reembolsado',DISPUTED:'Em contestação',CHARGED_BACK:'Chargeback'};
+    if(Object.hasOwn(labels,order.providerPaymentStatus)) return labels[order.providerPaymentStatus];
+  }
+  return order.requiresReview ? 'Em revisão' : ({PENDING:'Aguardando pagamento',PAID:'Pago',FAILED:'Falhou',EXPIRED:'Expirado',REFUNDED:'Estornado'})[order.payment_status] || order.payment_status || 'Não informado';
+};
 export function createCustomerOrderHistory({panel,call,snapshot,isCurrent,onExpired,onReorder,onMenu=null,onClear=()=>{}}) {
   const el=name=>panel.querySelector(`[data-${name}]`);
   const doc=panel.ownerDocument;
@@ -63,6 +70,14 @@ export function createCustomerOrderHistory({panel,call,snapshot,isCurrent,onExpi
     const delivery=styled('section','','customer-panel');delivery.append(node('h2','Entrega / Retirada'),styled('p',modality(order),'customer-order-meta'));
     if(order.modalidade==='entrega')delivery.append(node('p',order.endereco || 'Não informado'));grid.append(delivery);
     const payment=styled('section','','customer-panel');payment.append(node('h2','Pagamento'),styled('p',`Forma de pagamento: ${order.formaPagamento || 'Não informada'}`,'customer-order-meta'),badge(paymentStatus(order),order.requiresReview?'REVIEW':order.payment_status));grid.append(payment);
+    if(order.paymentProvider==='mercadopago') {
+      payment.append(node('p','Mercado Pago'));
+      if(order.payment_status==='PENDING' || order.payment_status==='EXPIRED' || order.requiresReview) {
+        const link=styled('a','Consultar pagamento','customer-button customer-button-secondary');
+        link.href='/payment-return.html?order_nsu='+encodeURIComponent(order.id);
+        payment.append(link);
+      }
+    }
     const totalPanel=styled('section','','customer-panel');totalPanel.append(node('h2','Totais'));
     const totals=styled('dl','','customer-totals');
     for(const [label,value] of [['Subtotal',order.subtotal],['Desconto',order.desconto],['Frete',order.frete],['Total',order.total]]) {

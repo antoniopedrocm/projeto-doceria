@@ -2,6 +2,7 @@ const {createHash}=require('node:crypto');
 const {FieldValue}=require('firebase-admin/firestore');
 const {readReservation,settleReservation}=require('./checkout-reservation');
 const error=(message,status=409)=>Object.assign(new Error(message),{httpStatus:status});
+const {canUseInfinitePay}=require('./online-payment-settings');
 const digest=value=>createHash('sha256').update(value).digest('hex');
 const validId=id=>typeof id==='string' && /^[a-f0-9]{64}$/.test(id);
 const validReference=value=>typeof value==='string' && /^[\w-]{1,160}$/.test(value);
@@ -15,7 +16,7 @@ function createFinancialEvents({db,admin,provider,verifyApproval,orderIdentity,n
   const approvalInput=refs=>({order_nsu:refs.orderNsu,transaction_nsu:refs.transactionNsu,slug:refs.slug});
   async function process(signal) {
     const id=signal.references.orderNsu,paymentRef=db.doc('checkoutPayments/'+id);
-    const payment=(await paymentRef.get()).data();if(!payment)throw error('Pedido não encontrado.',404);
+    const payment=(await paymentRef.get()).data();if(!canUseInfinitePay(payment))throw error('Pedido não encontrado.',404);
     const {storeId,orderId}=orderIdentity(payment),refs=signal.references,event=signal.eventHint,eventRef=eventsFor(storeId).doc(signal.fingerprint);
     const opType={refunded:'REFUND_EXPECTED',canceled:'CANCEL_EXPECTED'}[event];
     const existing=(await eventRef.get()).data();
@@ -36,7 +37,7 @@ function createFinancialEvents({db,admin,provider,verifyApproval,orderIdentity,n
     const outcome=await db.runTransaction(async tx=>{
       const [currentEvent,currentPayment,match,review]=await Promise.all([tx.get(eventRef),tx.get(paymentRef),tx.get(matches.doc(signal.fingerprint)),tx.get(reviews.doc(signal.fingerprint))]);
       if(!currentPayment.exists)throw error('Pedido não encontrado.',404);
-      const p=currentPayment.data();const identity=orderIdentity(p);
+      const p=currentPayment.data();if(!canUseInfinitePay(p))throw error('Pedido não encontrado.',404);const identity=orderIdentity(p);
       if(identity.storeId!==storeId || p.handle!==payment.handle || p.amount!==payment.amount)throw error('Referência de pagamento mudou.');
       if(match.exists)return {ok:true,eventDisposition:'MATCHED_EXPECTED_OPERATION',duplicate:true};
       if(review.exists)return {ok:true,eventDisposition:'DISMISSED_UNVERIFIED',duplicate:true};
@@ -86,14 +87,14 @@ function createFinancialEvents({db,admin,provider,verifyApproval,orderIdentity,n
     const ref=operations.doc(operationKey(paymentId,type,transactionNsu,slug)),paymentRef=db.doc('checkoutPayments/'+paymentId);
     // For cancellation, paid:false is required in addition to the Staff's
     // explicit execution record. It is not proof of a refund or a cancellation.
-    const p=(await paymentRef.get()).data();if(!p || orderIdentity(p).storeId!==storeId)throw error('Pagamento não encontrado.',404);
+    const p=(await paymentRef.get()).data();if(!canUseInfinitePay(p) || orderIdentity(p).storeId!==storeId)throw error('Pagamento não encontrado.',404);
     if(type==='CANCEL_EXPECTED') {
       const check=await provider.check({handle:p.handle,order_nsu:paymentId,transaction_nsu:transactionNsu,slug});
       if(check?.success!==true || check?.paid!==false)throw error('Pagamento aprovado ou consulta inconclusiva. Não registre como cancelamento.');
     }
     return db.runTransaction(async tx=>{
       const [saved,current]=await Promise.all([tx.get(ref),tx.get(paymentRef)]),d=current.data();
-      if(!d || orderIdentity(d).storeId!==storeId || d.handle!==p.handle || d.amount!==p.amount || d.requiresReview)throw error('Pagamento requer análise manual.');
+      if(!canUseInfinitePay(d) || orderIdentity(d).storeId!==storeId || d.handle!==p.handle || d.amount!==p.amount || d.requiresReview)throw error('Pagamento requer análise manual.');
       if(saved.exists) {
         const old=saved.data();
         if(type==='REFUND_EXPECTED' && old.status==='EXECUTION_RECORDED' && old.refundScope!=='FULL')throw error('Esta operação histórica não comprova estorno integral. Preserve o registro e mantenha a conciliação administrativa.');
@@ -129,7 +130,7 @@ function createFinancialEvents({db,admin,provider,verifyApproval,orderIdentity,n
   }
   async function lookup(storeId,paymentId) {
     if(!validId(paymentId))throw error('Pedido inválido.',400);
-    const p=(await db.doc('checkoutPayments/'+paymentId).get()).data();if(!p || orderIdentity(p).storeId!==storeId)throw error('Pagamento não encontrado.',404);
+    const p=(await db.doc('checkoutPayments/'+paymentId).get()).data();if(!canUseInfinitePay(p) || orderIdentity(p).storeId!==storeId)throw error('Pagamento não encontrado.',404);
     return {payment:{paymentId,orderId:p.orderId,storeId,payment_status:p.payment_status,amount:p.amount,
       transactionNsu:p.transactionNsu || null,slug:p.slug || null,captureMethod:p.captureMethod || null,requiresReview:!!p.requiresReview}};
   }

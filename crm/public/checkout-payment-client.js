@@ -26,6 +26,19 @@ export async function paymentStatusHeaders(hasReturnCapability=false) {
   if(user && !user.isAnonymous && user.providerData.some(p=>['google.com','password'].includes(p.providerId))) headers.Authorization=`Bearer ${await user.getIdToken()}`;
   return headers;
 }
+export function paymentCheckoutUrl(raw, provider) {
+  const url=new URL(raw);
+  const allowed=provider==='mercadopago'
+    ? url.hostname==='www.mercadopago.com.br' && url.pathname==='/checkout/v1/redirect' &&
+      url.searchParams.getAll('order_id').length===1 && /^ORDTST[0-9A-HJKMNP-TV-Z]{26}$/.test(url.searchParams.get('order_id') || '')
+    : !provider || provider==='infinitepay'
+      ? url.hostname==='infinitepay.io'||url.hostname.endsWith('.infinitepay.io')||url.hostname==='checkout.infinitepay.com.br'
+      : false;
+  if(url.protocol!=='https:' || url.username || url.password || (url.port && url.port!=='443') || !allowed) {
+    throw new Error('Link de pagamento inválido.');
+  }
+  return url.href;
+}
 export function paymentAttempt() {
   const prior=JSON.parse(sessionStorage.getItem(key) || 'null');
   if(prior?.idempotencyKey) return prior.idempotencyKey;
@@ -37,25 +50,30 @@ export function redirectToPayment(data, beforeNavigate=()=>{}) {
   if(data.paymentReturnToken) sessionStorage.setItem('doceria-payment-return:'+data.paymentId,JSON.stringify({token:data.paymentReturnToken}));
   if(data.payment_status==='PAID') {beforeNavigate();window.location.href=`./payment-return.html?order_nsu=${encodeURIComponent(data.paymentId)}`;return;}
   if(!data.checkoutUrl) throw new Error('Seu pedido está aguardando confirmação. Consulte Minha Conta.');
-  const url=new URL(data.checkoutUrl);
-  if(url.protocol!=='https:' || url.username || url.password || (url.port && url.port!=='443') ||
-    !(url.hostname==='infinitepay.io'||url.hostname.endsWith('.infinitepay.io')||url.hostname==='checkout.infinitepay.com.br')) throw new Error('Link de pagamento inválido.');
+  const url=paymentCheckoutUrl(data.checkoutUrl,data.paymentProvider);
   beforeNavigate();
-  window.location.assign(url.href);
+  window.location.assign(url);
 }
 let onlineEnabled=false;
+let onlineProvider='infinitepay';
 export function syncOnlinePaymentOption(customer,strong=false,phone=false) {
   const select=document.getElementById('payment-method-select');
   const guest=document.getElementById('guest-payment-method');
   syncPaymentChoices(guest,true,onlineEnabled,'guest-v1');
   if(!select) return;
-  syncPaymentChoices(select, (strong && isLinkedCustomer(customer)) || (phone && !!customer), onlineEnabled);
+  const linked=strong && isLinkedCustomer(customer);
+  syncPaymentChoices(select, linked || (phone && !!customer), onlineEnabled && (onlineProvider!=='mercadopago' || linked));
+  if(onlineProvider==='mercadopago' && !linked && select.value==='ONLINE_NOW') {
+    select.value='AGREED_LATER';
+    select.dispatchEvent(new select.ownerDocument.defaultView.Event('change'));
+  }
 }
 export async function enableOnlinePayment(storeId,getCustomer=()=>null,isStrong=()=>false,isPhone=()=>false) {
   try {
     const r=await fetch(`${apiBaseUrl}/checkout/config?lojaId=${encodeURIComponent(storeId)}`);
     const config=await r.json();
     onlineEnabled=r.ok && config.enabled===true;
+    onlineProvider=config.paymentProvider || 'infinitepay';
     syncOnlinePaymentOption(getCustomer(),isStrong(),isPhone());
   } catch { /* Store keeps its current payment methods until configured. */ }
 }

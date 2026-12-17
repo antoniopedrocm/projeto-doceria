@@ -26,7 +26,7 @@ async function deliveryFreight({db,storeId,config,v1,read}) {
   } catch {return null;}
 }
 // Recheck the intent inside the order transaction, not only in HTTP middleware.
-async function assertFulfillment({db,storeId,pickup,read=ref=>ref.get()}) {
+async function assertFulfillment({db,storeId,pickup,online=false,read=ref=>ref.get()}) {
   const root=`lojas/${storeId}`;
   const [store,definition]=await Promise.all([read(db.doc(root)),read(db.doc(root+'/configuracoes/storefront'))]);
   if(!store.exists)throw error('STORE_NOT_FOUND',404);
@@ -34,6 +34,7 @@ async function assertFulfillment({db,storeId,pickup,read=ref=>ref.get()}) {
   if(!identity.active)throw error('STORE_INACTIVE',403);
   if(!identity.catalogEnabled || !identity.category)throw error('CATALOG_UNAVAILABLE');
   if(identity.v1 && data[pickup?'pickup':'delivery']?.enabled!==true)throw error(pickup?'PICKUP_UNAVAILABLE':'DELIVERY_UNAVAILABLE');
+  if(online && identity.v1 && data.onlinePayment?.enabled!==true)throw error('PAYMENT_UNAVAILABLE',503);
 }
 function publicSchedule(config = {}) {
   const schedule = {};
@@ -140,9 +141,9 @@ function mountStoreRoutes(app, resolver) {
     const path = req.path.toLowerCase().replace(/\/+$/,'') || '/';
     if (!['/produtos','/pedidos','/checkout/confirmar','/frete/calcular','/checkout/config'].includes(path)) return next();
     const storeId = req.query.lojaId || req.body?.lojaId;
-    if (!storeId) return next(); // Existing missing-parameter contract.
+    if (!storeId) return path==='/checkout/config' ? res.status(400).json({enabled:false}) : next();
     try {
-      const {publicConfig:c} = await resolver.resolve(storeId);
+      const {publicConfig:c,payment} = await resolver.resolve(storeId);
       if (!c.active) throw error('STORE_INACTIVE',403);
       if (c.readiness.catalog !== 'READY') throw error('CATALOG_UNAVAILABLE');
       if (['/pedidos','/checkout/confirmar'].includes(path) && req.method === 'POST') {
@@ -150,10 +151,12 @@ function mountStoreRoutes(app, resolver) {
         if (c.readiness.schedule !== 'READY') throw error('CONFIG_UNAVAILABLE',503);
         if (c.schedule.effectiveAvailability !== 'OPEN') throw error('STORE_CLOSED',403);
         if (c.readiness[pickup ? 'pickup' : 'delivery'] !== 'READY') throw error(pickup ? 'PICKUP_UNAVAILABLE' : 'DELIVERY_UNAVAILABLE');
-        if (req.body?.pagamento?.forma === 'Online' && c.readiness.payment !== 'READY') throw error('PAYMENT_UNAVAILABLE',503);
+        // Checkout confirmation resolves the provider after checking for an existing attempt.
+        if (path === '/pedidos' && req.body?.pagamento?.forma === 'Online' && c.readiness.payment !== 'READY') throw error('PAYMENT_UNAVAILABLE',503);
       }
       if (path === '/frete/calcular' && c.readiness.delivery !== 'READY') throw error('DELIVERY_UNAVAILABLE');
-      if (path === '/checkout/config') return res.json({enabled:c.onlinePayment.available});
+      if (path === '/checkout/config') return res.json({enabled:c.onlinePayment.available,
+        ...(payment?.paymentProvider==='mercadopago'?{paymentProvider:'mercadopago'}:{})});
       return next();
     } catch(e) {return sendError(res,e);}
   });

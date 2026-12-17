@@ -5,7 +5,8 @@ match /databases/{database}/documents {
 function receiptServerFields() {
   return ['manualPaymentReceipt', 'adminPaymentAdjustment', 'paidAt', 'adminRevision',
     'financialOperationId', 'paymentMethodResolvedAt', 'transactionNsu', 'slug',
-    'captureMethod', 'refundedAt', 'refundAmount', 'reservation'];
+    'captureMethod', 'refundedAt', 'refundAmount', 'reservation',
+    'paymentProvider', 'paymentEnvironment', 'providerPaymentStatus'];
 }
 function safeOfflineOrderCreation() {
   let data = request.resource.data;
