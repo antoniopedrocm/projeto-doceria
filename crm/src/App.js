@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'react';
+import { buildClientDocumentFields, getClientDocumentForForm, isValidClientDocument, normalizeClientDocumentInput } from './utils/clientDocument';
 import { Play } from 'lucide-react';
 import {
   LayoutDashboard, Users, ShoppingCart, Package, Calendar, Truck, DollarSign, BarChart3,
@@ -9810,7 +9811,11 @@ function App() {
 
     const handleSubmit = async (e) => {
         e.preventDefault();
-        const fiscalDocument = String(formData.cpf || formData.documento || '').replace(/\D/g, '');
+        const documentFields = buildClientDocumentFields(formData);
+        if (!isValidClientDocument(documentFields.cpf)) {
+            alert('Informe um CPF com 11 dígitos ou CNPJ com 14 dígitos.');
+            return;
+        }
         const fiscalZip = String(formData.cep || '').replace(/\D/g, '');
         const fiscalCity = String(formData.cidade || 'Goiania').trim();
         const fiscalState = String(formData.uf || 'GO').trim().toUpperCase().slice(0, 2);
@@ -9825,8 +9830,7 @@ function App() {
         };
         const updateData = {
             ...formData,
-            cpf: fiscalDocument,
-            documento: fiscalDocument,
+            ...documentFields,
             cep: fiscalZip,
             bairro: fiscalAddress.district,
             cidade: fiscalCity,
@@ -9846,12 +9850,13 @@ function App() {
     const handleEdit = (client) => {
       const firstAddress = Array.isArray(client.enderecos) ? client.enderecos[0] : null;
       const address = client.address || firstAddress || {};
+      const document = getClientDocumentForForm(client);
       setEditingClient(client);
       setFormData({
         ...defaultClientFormData,
         ...client,
-        cpf: client.cpf || client.documento || '',
-        documento: client.documento || client.cpf || '',
+        cpf: document,
+        documento: document,
         endereco: client.endereco || address.street || address.logradouro || address.enderecoCompleto || '',
         cep: client.cep || address.zip || address.cep || '',
         bairro: client.bairro || address.district || address.bairro || '',
@@ -9890,7 +9895,10 @@ function App() {
               <Input label="Nome Completo" type="text" value={formData.nome} onChange={(e) => setFormData({...formData, nome: e.target.value})} required />
               <Input label="Email" type="email" value={formData.email} onChange={(e) => setFormData({...formData, email: e.target.value})} />
               <Input label="Telefone" type="tel" value={formData.telefone} onChange={(e) => setFormData({...formData, telefone: e.target.value})} />
-              <Input label="CPF" type="text" value={formData.cpf || formData.documento || ''} onChange={(e) => setFormData({...formData, cpf: e.target.value, documento: e.target.value})} />
+              <Input label="CPF/CNPJ" type="text" inputMode="numeric" pattern="[0-9]{11}|[0-9]{14}" title="Informe 11 dígitos para CPF ou 14 dígitos para CNPJ" value={formData.cpf || ''} onChange={(e) => {
+                const document = normalizeClientDocumentInput(e.target.value);
+                setFormData(prev => ({ ...prev, cpf: document, documento: document }));
+              }} />
               <Input label="Data de Aniversário" type="date" value={formData.aniversario} onChange={(e) => setFormData({...formData, aniversario: e.target.value})} />
               <Input label="CEP" type="text" value={formData.cep || ''} onChange={(e) => setFormData({...formData, cep: e.target.value})} />
               <Input label="Endereço" type="text" value={formData.endereco} onChange={(e) => setFormData({...formData, endereco: e.target.value})} />
