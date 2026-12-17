@@ -6,6 +6,23 @@ const secretManager = new SecretManagerServiceClient();
 const MAX_CERTIFICATE_BYTES = 5 * 1024 * 1024;
 const MAX_ADDITIONAL_INFO_LENGTH = 5000;
 const DEFAULT_NCM_PRODUCT = '19059090';
+const INITIAL_FISCAL_NCMS = [
+  {number: '19059090', description: 'bolo, bolo de pote, torta, brownie, cupcake etc.'},
+  {number: '17049090', description: 'doces e confeitos sem cacau'},
+  {number: '18069000', description: 'produtos predominantemente de chocolate/cacau'},
+];
+
+const validateFiscalNcm = (number, description) => {
+  const normalizedNumber = String(number || '').trim();
+  const normalizedDescription = String(description || '').trim();
+  if (!/^\d{8}$/.test(normalizedNumber)) {
+    throw new Error('O número do NCM deve conter exatamente 8 dígitos numéricos.');
+  }
+  if (!normalizedDescription) {
+    throw new Error('Informe a descrição do NCM.');
+  }
+  return {number: normalizedNumber, description: normalizedDescription};
+};
 
 const INVOICE_STATUS = {
   VALIDATING: 'validating',
@@ -586,6 +603,23 @@ const createFiscalFunctions = ({
     const lojaId = String(request.data?.lojaId || '').trim();
     const requester = await requireStoreReadAccess(uid, lojaId);
     return {uid, lojaId, requester};
+  };
+
+  const ncmCollection = (lojaId) => db.collection('lojas').doc(lojaId).collection('fiscalNcms');
+
+  const ensureInitialNcms = async (lojaId) => {
+    const refs = INITIAL_FISCAL_NCMS.map(({number}) => ncmCollection(lojaId).doc(number));
+    await db.runTransaction(async (transaction) => {
+      const snapshots = await Promise.all(refs.map((ref) => transaction.get(ref)));
+      snapshots.forEach((snapshot, index) => {
+        if (!snapshot.exists) {
+          transaction.create(refs[index], {
+            ...INITIAL_FISCAL_NCMS[index],
+            createdAt: FieldValue.serverTimestamp(),
+          });
+        }
+      });
+    });
   };
 
   const artifactPath = (lojaId, invoiceId, filename) => `fiscal/${lojaId}/invoices/${invoiceId}/${filename}`;
@@ -1378,6 +1412,50 @@ const createFiscalFunctions = ({
   };
 
   return {
+    fiscalListNcms: onCall(async (request) => {
+      try {
+        const {lojaId} = await requireReadContext(request);
+        await ensureInitialNcms(lojaId);
+        const snapshot = await ncmCollection(lojaId).get();
+        return {ncms: snapshot.docs.map((item) => ({
+          number: item.id,
+          description: item.get('description') || '',
+        })).sort((a, b) => a.number.localeCompare(b.number))};
+      } catch (error) {
+        logger.error('fiscalListNcms failed', error);
+        throw normalizeHttpsError(error);
+      }
+    }),
+
+    fiscalCreateNcm: onCall(async (request) => {
+      try {
+        const {uid, lojaId} = await requireCallableContext(request);
+        let ncm;
+        try {
+          ncm = validateFiscalNcm(request.data?.number, request.data?.description);
+        } catch (error) {
+          throw new HttpsError('invalid-argument', error.message);
+        }
+        await ensureInitialNcms(lojaId);
+        const ref = ncmCollection(lojaId).doc(ncm.number);
+        await db.runTransaction(async (transaction) => {
+          const existing = await transaction.get(ref);
+          if (existing.exists) {
+            throw new HttpsError('already-exists', 'Este NCM já está cadastrado.');
+          }
+          transaction.create(ref, {
+            ...ncm,
+            createdAt: FieldValue.serverTimestamp(),
+            createdByUid: uid,
+          });
+        });
+        return {ncm};
+      } catch (error) {
+        logger.error('fiscalCreateNcm failed', error);
+        throw normalizeHttpsError(error);
+      }
+    }),
+
     fiscalGetConfiguration: onCall(async (request) => {
       try {
         const {lojaId, requester} = await requireReadContext(request);
@@ -1934,4 +2012,4 @@ const createFiscalFunctions = ({
   };
 };
 
-module.exports = {createFiscalFunctions};
+module.exports = {createFiscalFunctions, validateFiscalNcm};

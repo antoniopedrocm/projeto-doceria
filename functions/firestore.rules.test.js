@@ -279,6 +279,20 @@ after(async () => {
   await testEnv.cleanup();
 });
 
+describe("catalogo fiscal de NCM", () => {
+  test("somente as Functions acessam o catalogo, sem bloquear produtos fiscais", async () => {
+    const managerDb = testEnv.authenticatedContext("manager-a").firestore();
+    const ownerDb = testEnv.authenticatedContext("owner").firestore();
+    const ncmPath = ["lojas", STORE_A, "fiscalNcms", "21069090"];
+    await assertFails(setDoc(doc(managerDb, ...ncmPath), {
+      number: "21069090", description: "preparações alimentícias",
+    }));
+    await assertFails(getDoc(doc(ownerDb, ...ncmPath)));
+    await assertSucceeds(setDoc(doc(managerDb, "lojas", STORE_A,
+        "fiscalProducts", "produto-teste"), {ncm: "19059090"}));
+  });
+});
+
 describe("regras de caixa por perfil e loja", () => {
   test("atendente le somente o registro operacional da propria loja", async () => {
     const db = testEnv.authenticatedContext("attendant-a").firestore();

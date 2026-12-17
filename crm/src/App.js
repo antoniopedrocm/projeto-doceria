@@ -126,11 +126,6 @@ const ROLE_CLIENT = 'cliente';
 const ROLE_DEFAULT = ROLE_ATTENDANT;
 const STORE_ALL_KEY = '__all__';
 const DEFAULT_NCM_PRODUCT = '19059090';
-const NCM_PRODUCT_OPTIONS = [
-  { value: '19059090', label: '1905.90.90 - bolo, bolo de pote, torta, brownie, cupcake etc.' },
-  { value: '17049090', label: '1704.90.90 - doces e confeitos sem cacau' },
-  { value: '18069000', label: '1806.90.00 - produtos predominantemente de chocolate/cacau' },
-];
 const DEFAULT_CFOP_OPERATION = '5101';
 const CFOP_OPERATION_OPTIONS = [
   { value: '5101', label: '5101 - Produção própria dentro de GO' },
@@ -16887,6 +16882,14 @@ const handleSubmit = async (e) => {
     const [fiscalProductSearchTerm, setFiscalProductSearchTerm] = useState('');
     const [fiscalProductConflictMode, setFiscalProductConflictMode] = useState('fill-empty');
     const [savingFiscalProducts, setSavingFiscalProducts] = useState(false);
+    const [fiscalNcms, setFiscalNcms] = useState([]);
+    const [fiscalNcmsLoading, setFiscalNcmsLoading] = useState(false);
+    const [fiscalNcmsError, setFiscalNcmsError] = useState('');
+    const [showNewNcm, setShowNewNcm] = useState(false);
+    const [newNcmNumber, setNewNcmNumber] = useState('');
+    const [newNcmDescription, setNewNcmDescription] = useState('');
+    const [newNcmError, setNewNcmError] = useState('');
+    const [savingNewNcm, setSavingNewNcm] = useState(false);
     const [issuerForm, setIssuerForm] = useState({
       cnpj: '37185245000140',
       legalName: 'ANA GUIMARAES DOCERIA LTDA',
@@ -16925,6 +16928,10 @@ const handleSubmit = async (e) => {
       csc: ''
     });
     const isReadOnly = currentUser?.role === ROLE_ACCOUNTANT;
+    const fiscalNcmOptions = useMemo(() => fiscalNcms.map((ncm) => ({
+      value: ncm.number,
+      label: `${formatNcmCode(ncm.number)} - ${ncm.description}`
+    })), [fiscalNcms]);
     const isPlatformAdmin = currentUser?.role === ROLE_OWNER && currentUser?.canAccessAllStores;
     const canViewFullFiscalDocument = [ROLE_OWNER, ROLE_MANAGER, ROLE_ACCOUNTANT].includes(currentUser?.role);
 
@@ -17823,6 +17830,68 @@ const handleSubmit = async (e) => {
 
       return () => { cancelled = true; };
     }, [effectiveStoreId]);
+
+    useEffect(() => {
+      if (!effectiveStoreId) {
+        setFiscalNcms([]);
+        return undefined;
+      }
+      let cancelled = false;
+      setFiscalNcms([]);
+      setFiscalNcmsError('');
+      setFiscalNcmsLoading(true);
+      httpsCallable(functions, 'fiscalListNcms')({ lojaId: effectiveStoreId })
+        .then((response) => {
+          if (!cancelled) setFiscalNcms((previous) => {
+            const byNumber = new Map((response.data?.ncms || []).map((ncm) => [ncm.number, ncm]));
+            previous.forEach((ncm) => byNumber.set(ncm.number, ncm));
+            return [...byNumber.values()].sort((a, b) => a.number.localeCompare(b.number));
+          });
+        })
+        .catch((error) => {
+          if (!cancelled) setFiscalNcmsError(error?.message || 'Não foi possível carregar os NCMs.');
+        })
+        .finally(() => {
+          if (!cancelled) setFiscalNcmsLoading(false);
+        });
+      return () => { cancelled = true; };
+    }, [effectiveStoreId]);
+
+    const handleCreateNcm = async () => {
+      const number = newNcmNumber.trim();
+      const description = newNcmDescription.trim();
+      if (!/^\d{8}$/.test(number)) {
+        setNewNcmError('O número do NCM deve conter exatamente 8 dígitos numéricos.');
+        return;
+      }
+      if (!description) {
+        setNewNcmError('Informe a descrição do NCM.');
+        return;
+      }
+      if (fiscalNcms.some((ncm) => ncm.number === number)) {
+        setNewNcmError('Este NCM já está cadastrado.');
+        return;
+      }
+      setSavingNewNcm(true);
+      setNewNcmError('');
+      try {
+        const response = await httpsCallable(functions, 'fiscalCreateNcm')({
+          lojaId: effectiveStoreId, number, description
+        });
+        const created = response.data.ncm;
+        setFiscalNcms((previous) => [...previous, created].sort((a, b) => a.number.localeCompare(b.number)));
+        setProductForm((previous) => ({ ...previous, ncm: created.number }));
+        setShowNewNcm(false);
+        setNewNcmNumber('');
+        setNewNcmDescription('');
+      } catch (error) {
+        setNewNcmError(error?.code === 'functions/already-exists'
+          ? 'Este NCM já está cadastrado.'
+          : (error?.message || 'Não foi possível cadastrar o NCM.'));
+      } finally {
+        setSavingNewNcm(false);
+      }
+    };
 
     const callablePayload = (extra = {}) => ({
       lojaId: effectiveStoreId,
@@ -19755,12 +19824,25 @@ const handleSubmit = async (e) => {
                 onChange={(e) => setProductForm({ ...productForm, description: e.target.value })}
                 required={!hasMultipleFiscalProductsSelected}
               />
-              <Select label="NCM do produto" value={normalizeFiscalCode(productForm.ncm)} onChange={(e) => setProductForm({ ...productForm, ncm: e.target.value })} required>
-                {productForm.ncm && !NCM_PRODUCT_OPTIONS.some((option) => option.value === normalizeFiscalCode(productForm.ncm)) && (
+              <div className="space-y-2">
+              <Select label="NCM do produto" value={normalizeFiscalCode(productForm.ncm)} onChange={(e) => setProductForm({ ...productForm, ncm: e.target.value })} disabled={fiscalNcmsLoading || Boolean(fiscalNcmsError)} required>
+                {fiscalNcmOptions.length > 0 && productForm.ncm && !fiscalNcmOptions.some((option) => option.value === normalizeFiscalCode(productForm.ncm)) && (
                   <option value={normalizeFiscalCode(productForm.ncm)}>{formatNcmCode(productForm.ncm)} - NCM cadastrado</option>
                 )}
-                {NCM_PRODUCT_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                {fiscalNcmOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
               </Select>
+              {fiscalNcmsError && <p role="alert" className="text-sm text-red-700">{fiscalNcmsError}</p>}
+              {!isReadOnly && <button type="button" className="text-sm font-medium text-pink-700 underline hover:text-pink-800" onClick={() => { setShowNewNcm(!showNewNcm); setNewNcmError(''); }}>+ Cadastrar novo NCM</button>}
+              {showNewNcm && !isReadOnly && <div className="rounded-xl border border-pink-200 bg-pink-50 p-4 space-y-3">
+                <Input label="Número do NCM" value={newNcmNumber} inputMode="numeric" placeholder="19059090" onChange={(e) => { if (/^\d*$/.test(e.target.value)) setNewNcmNumber(e.target.value); }} />
+                <Input label="Descrição" value={newNcmDescription} onChange={(e) => setNewNcmDescription(e.target.value)} />
+                {newNcmError && <p role="alert" className="text-sm text-red-700">{newNcmError}</p>}
+                <div className="flex gap-2">
+                  <Button type="button" size="sm" disabled={savingNewNcm} onClick={handleCreateNcm}>{savingNewNcm ? 'Salvando...' : 'Salvar NCM'}</Button>
+                  <Button type="button" size="sm" variant="secondary" onClick={() => setShowNewNcm(false)}>Cancelar</Button>
+                </div>
+              </div>}
+              </div>
               <Input label="Unidade" value={productForm.unit} onChange={(e) => setProductForm({ ...productForm, unit: e.target.value })} />
               <Input label="Origem" type="number" value={productForm.origin} onChange={(e) => setProductForm({ ...productForm, origin: e.target.value })} />
               <Input label="ICMS/CST" value={productForm.csosn} onChange={(e) => setProductForm({ ...productForm, csosn: e.target.value })} />
@@ -19771,7 +19853,7 @@ const handleSubmit = async (e) => {
             </div>
             <div className="flex justify-end gap-3 pt-4">
               <Button variant="secondary" type="button" disabled={savingFiscalProducts} onClick={() => { setShowProductModal(false); resetProductForm(); }}>Cancelar</Button>
-              <Button type="submit" disabled={savingFiscalProducts}><Save className="w-4 h-4" /> {savingFiscalProducts ? 'Salvando...' : 'Salvar'}</Button>
+              <Button type="submit" disabled={savingFiscalProducts || fiscalNcmsLoading || Boolean(fiscalNcmsError)}><Save className="w-4 h-4" /> {savingFiscalProducts ? 'Salvando...' : 'Salvar'}</Button>
             </div>
           </form>
         </Modal>
@@ -20108,7 +20190,10 @@ const handleSubmit = async (e) => {
                       <div className="grid grid-cols-1 md:grid-cols-5 gap-3 items-end">
                         <Input label="Código" value={item.code || ''} onChange={(event) => updateManualInvoiceItem(item.draftId, { code: event.target.value })} />
                         <Select label="NCM" value={normalizeFiscalCode(item.ncm || DEFAULT_NCM_PRODUCT)} onChange={(event) => updateManualInvoiceItem(item.draftId, { ncm: event.target.value })}>
-                          {NCM_PRODUCT_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                          {item.ncm && !fiscalNcmOptions.some((option) => option.value === normalizeFiscalCode(item.ncm)) && (
+                            <option value={normalizeFiscalCode(item.ncm)}>{formatNcmCode(item.ncm)} - NCM cadastrado</option>
+                          )}
+                          {fiscalNcmOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                         </Select>
                         <Input label="Unidade" value={item.unit || 'un'} onChange={(event) => updateManualInvoiceItem(item.draftId, { unit: event.target.value })} />
                         <Input label="CSOSN/CST" value={item.csosn || '102'} onChange={(event) => updateManualInvoiceItem(item.draftId, { csosn: event.target.value })} />
